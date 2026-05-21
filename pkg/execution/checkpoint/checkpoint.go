@@ -7,19 +7,23 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/backoff"
+	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/cqrs"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/execution"
 	"github.com/inngest/inngest/pkg/execution/apiresult"
+	"github.com/inngest/inngest/pkg/execution/defers"
 	"github.com/inngest/inngest/pkg/execution/exechttp"
 	"github.com/inngest/inngest/pkg/execution/executor"
 	"github.com/inngest/inngest/pkg/execution/executor/queueref"
 	"github.com/inngest/inngest/pkg/execution/queue"
+	sv1 "github.com/inngest/inngest/pkg/execution/state"
 	"github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/inngest"
 	"github.com/inngest/inngest/pkg/logger"
@@ -85,6 +89,12 @@ func (c checkpointer) Metrics() MetricsProvider {
 	return c.MetricsProvider
 }
 
+func sanitizeLogValue(v string) string {
+	v = strings.ReplaceAll(v, "\n", "")
+	v = strings.ReplaceAll(v, "\r", "")
+	return v
+}
+
 // CheckpointSyncSteps handles the checkpointing of new steps via sync, HTTP-based functions
 // that are treated as API endpoints.
 //
@@ -122,10 +132,14 @@ func (c checkpointer) CheckpointSyncSteps(ctx context.Context, input SyncCheckpo
 		return s.Op == enums.OpcodeRunComplete
 	})
 
-	// When we have >1 steps (parallel mode), we need to set ForceStepPlan to disable
-	// immediate execution in the SDK. This ensures that parallel steps are properly
-	// planned rather than executed immediately.
-	if len(input.Steps) > 1 && !input.Metadata.Config.ForceStepPlan {
+	// >1 non-lazy steps means parallel mode — see enums.OpcodeIsLazy.
+	nonLazyCount := 0
+	for _, s := range input.Steps {
+		if !enums.OpcodeIsLazy(s.Op) {
+			nonLazyCount++
+		}
+	}
+	if nonLazyCount > 1 && !input.Metadata.Config.ForceStepPlan {
 		if err := c.State.UpdateMetadata(ctx, input.Metadata.ID, state.MutableConfig{
 			ForceStepPlan:  true,
 			RequestVersion: input.Metadata.Config.RequestVersion,
@@ -143,7 +157,30 @@ func (c checkpointer) CheckpointSyncSteps(ctx context.Context, input SyncCheckpo
 	// at some point in the future.
 	onChangeToAsync := sync.OnceFunc(func() { c.updateSpanAsync(ctx, input) })
 
+	// Drain priority opcodes before the rest.
+	//
+	// NOTE: This assumes that ops are processed sequentially. If they aren't,
+	// then priority order would only decrease the chance of a race, but not
+	// eliminate it.
+	ordered := make([]state.GeneratorOpcode, 0, len(input.Steps))
 	for _, op := range input.Steps {
+		if enums.OpcodeIsPriority(op.Op) {
+			ordered = append(ordered, op)
+		}
+	}
+	for _, op := range input.Steps {
+		if !enums.OpcodeIsPriority(op.Op) {
+			ordered = append(ordered, op)
+		}
+	}
+
+	if !complete {
+		if input.Metadata.Metrics.StateSize+stepOutputSize(ordered) > consts.DefaultMaxStateSizeLimit {
+			return fmt.Errorf("run state size limit exceeded: %w", sv1.ErrStateOverflowed)
+		}
+	}
+
+	for _, op := range ordered {
 		attrs := tracing.GeneratorAttrs(&op)
 		tracing.AddMetadataTenantAttrs(attrs, input.Metadata.ID)
 
@@ -157,19 +194,24 @@ func (c checkpointer) CheckpointSyncSteps(ctx context.Context, input SyncCheckpo
 				l.Error("error fetching checkpoint step output", "error", err)
 			}
 
+			if len(output) > consts.MaxStepOutputSize {
+				return fmt.Errorf("step %s output too large: %w", op.ID, sv1.ErrStepOutputTooLarge)
+			}
+
 			if !complete {
 				// Checkpointing happens in this API when either the function finishes or we move to
 				// async.  Therefore, we onl want to save state if we don't have a complete opcode,
 				// as all complete functions will never re-enter.
 				_, err := c.State.SaveStep(ctx, input.Metadata.ID, op.ID, []byte(output))
+				stepName := sanitizeLogValue(op.UserDefinedName())
 				if errors.Is(err, state.ErrDuplicateResponse) || errors.Is(err, state.ErrIdempotentResponse) {
 					// Ignore.
-					l.Warn("duplicate checkpoint step", "id", input.Metadata.ID)
+					l.Warn("duplicate checkpoint step", "id", input.Metadata.ID, "name", stepName)
 					continue
 				}
 				if err != nil {
-					l.Error("error saving checkpointed step state", "error", err)
-					return fmt.Errorf("failed to save step %s: %w", op.ID, err)
+					l.Error("error saving checkpointed step state", "name", stepName, "error", err)
+					return fmt.Errorf("failed to save step %s (%s): %w", op.ID, stepName, err)
 				}
 			}
 
@@ -185,7 +227,7 @@ func (c checkpointer) CheckpointSyncSteps(ctx context.Context, input SyncCheckpo
 				meta.SpanNameStep,
 				&tracing.CreateSpanOptions{
 					Debug:      &tracing.SpanDebugData{Location: "checkpoint.SyncStep"},
-					Seed:       []byte(fmt.Sprintf("%s:%d", op.ID, runCtx.AttemptCount())),
+					Seed:       stepDynamicSeed(op, runCtx.AttemptCount()),
 					Parent:     tracing.RunSpanRefFromMetadata(input.Metadata),
 					StartTime:  op.Timing.Start(),
 					EndTime:    op.Timing.End(),
@@ -223,7 +265,7 @@ func (c checkpointer) CheckpointSyncSteps(ctx context.Context, input SyncCheckpo
 				meta.SpanNameStep,
 				&tracing.CreateSpanOptions{
 					Debug:      &tracing.SpanDebugData{Location: "checkpoint.SyncErr"},
-					Seed:       []byte(fmt.Sprintf("%s:%d", op.ID, runCtx.AttemptCount())),
+					Seed:       stepDynamicSeed(op, runCtx.AttemptCount()),
 					Parent:     tracing.RunSpanRefFromMetadata(input.Metadata),
 					StartTime:  op.Timing.Start(),
 					EndTime:    op.Timing.End(),
@@ -277,9 +319,7 @@ func (c checkpointer) CheckpointSyncSteps(ctx context.Context, input SyncCheckpo
 			}
 
 		case enums.OpcodeRunComplete:
-			result := struct {
-				Data apiresult.APIResult `json:"data"`
-			}{}
+			result := apiresult.APIResult{}
 			if err := json.Unmarshal(op.Data, &result); err != nil {
 				l.Error("error unmarshalling api result from sync RunComplete op", "error", err)
 			}
@@ -292,8 +332,52 @@ func (c checkpointer) CheckpointSyncSteps(ctx context.Context, input SyncCheckpo
 			}, enums.RunStatusCompleted)
 
 			// Call finalize and process the entire op.
-			if err := c.finalize(ctx, *input.Metadata, result.Data); err != nil {
+			if err := c.finalize(ctx, *input.Metadata, result); err != nil {
 				l.Error("error finalizing sync run", "error", err)
+			}
+
+			finishedResp := sv1.DriverResponse{
+				StatusCode: result.StatusCode,
+				Output:     result.Body,
+				Duration:   result.Duration,
+			}
+			if result.StatusCode < 200 || result.StatusCode > 299 {
+				errStr := fmt.Sprintf("invalid status code: %d", result.StatusCode)
+				finishedResp.Err = &errStr
+			}
+
+			c.Executor.RunFunctionFinishedLifecycle(
+				ctx,
+				*input.Metadata,
+				runCtx.LifecycleItem(),
+				runCtx.Events(),
+				finishedResp,
+			)
+
+		case enums.OpcodeDeferAdd:
+			if err := defers.SaveFromOp(ctx, c.State, l, input.Metadata.ID, op); err != nil {
+				// Log without returning the error: a bad defer must
+				// never fail its parent run. We may rethink this as
+				// the Defer feature matures.
+				l.Error(
+					"error handling defer add in checkpoint",
+					"error", err,
+					"step_id", sanitizeLogValue(op.ID),
+					"run_id", input.Metadata.ID.RunID.String(),
+				)
+			}
+
+		case enums.OpcodeDeferAbort:
+			if err := defers.AbortFromOp(ctx, c.State, l, input.Metadata.ID, op); err != nil {
+				// Log without returning the error: a bad defer must
+				// never fail its parent run. We may rethink this as
+				// the Defer feature matures.
+				l.Error(
+					"error handling defer abort in checkpoint",
+					"error", err,
+					"step_id", sanitizeLogValue(op.ID),
+					"run_id", input.Metadata.ID.RunID.String(),
+				)
 			}
 
 		default:
@@ -388,6 +472,10 @@ func (c checkpointer) checkpointAsyncSteps(ctx context.Context, input AsyncCheck
 		return fmt.Errorf("cannot checkpoint async steps")
 	}
 
+	if md.Metrics.StateSize+stepOutputSize(input.Steps) > consts.DefaultMaxStateSizeLimit {
+		return fmt.Errorf("run state size limit exceeded: %w", sv1.ErrStateOverflowed)
+	}
+
 	for _, op := range input.Steps {
 		attrs := tracing.GeneratorAttrs(&op)
 		tracing.AddMetadataTenantAttrs(attrs, md.ID)
@@ -399,6 +487,10 @@ func (c checkpointer) checkpointAsyncSteps(ctx context.Context, input AsyncCheck
 			output, err := op.Output()
 			if err != nil {
 				l.Error("error fetching checkpoint step output", "error", err)
+			}
+
+			if len(output) > consts.MaxStepOutputSize {
+				return fmt.Errorf("step %s output too large: %w", op.ID, sv1.ErrStepOutputTooLarge)
 			}
 
 			_, err = c.State.SaveStep(ctx, md.ID, op.ID, []byte(output))
@@ -421,7 +513,7 @@ func (c checkpointer) checkpointAsyncSteps(ctx context.Context, input AsyncCheck
 				meta.SpanNameStep,
 				&tracing.CreateSpanOptions{
 					Debug:      &tracing.SpanDebugData{Location: "checkpoint.AsyncStep"},
-					Seed:       []byte(fmt.Sprintf("%s:%d", op.ID, 0)),
+					Seed:       stepDynamicSeed(op, 0),
 					Parent:     tracing.RunSpanRefFromMetadata(&md),
 					StartTime:  op.Timing.Start(),
 					EndTime:    op.Timing.End(),
@@ -434,6 +526,59 @@ func (c checkpointer) checkpointAsyncSteps(ctx context.Context, input AsyncCheck
 			}
 
 			c.processMetadata(ctx, l, input.AccountID, &md, stepSpanRef, op, "checkpoint.AsyncStep.metadata")
+
+		case enums.OpcodeStepPlanned:
+			// When the SDK announces a step is about to run, we open a Running
+			// executor.step span to show progress to the user.
+			_, err := c.TracerProvider.CreateSpan(
+				tracing.WithExecutionContext(ctx, tracing.ExecutionContext{
+					Identifier: md.ID,
+					Attempt:    0,
+				}),
+				meta.SpanNameStep,
+				&tracing.CreateSpanOptions{
+					Debug: &tracing.SpanDebugData{Location: "checkpoint.AsyncStepPlanned"},
+
+					// Set the same dynamic span ID as the eventual completion arm.
+					// We use DynamicSpanIDOverride instead of Seed to avoid setting the same
+					// span ID.
+					DynamicSpanIDOverride: tracing.DeterministicSpanConfig(stepDynamicSeed(op, 0)).SpanID.String(),
+					Parent:                tracing.RunSpanRefFromMetadata(&md),
+					StartTime:             op.Timing.Start(),
+					Attributes:            stepPlannedAttrs(attrs, op, input.RunID),
+				},
+			)
+			if err != nil {
+				// Processing the leading-edge is best effort both in the executor and SDK.
+				// We'll eventually get the completion arm even if this fails.
+				l.Warn("error saving leading-edge span for StepPlanned", "error", err, "step_id", op.ID)
+			}
+
+		case enums.OpcodeDeferAdd:
+			if err := defers.SaveFromOp(ctx, c.State, l, md.ID, op); err != nil {
+				// Log without returning the error: a bad defer must
+				// never fail its parent run. We may rethink this as
+				// the Defer feature matures.
+				l.Error(
+					"error handling defer add in checkpoint",
+					"error", err,
+					"step_id", sanitizeLogValue(op.ID),
+					"run_id", md.ID.RunID.String(),
+				)
+			}
+
+		case enums.OpcodeDeferAbort:
+			if err := defers.AbortFromOp(ctx, c.State, l, md.ID, op); err != nil {
+				// Log without returning the error: a bad defer must
+				// never fail its parent run. We may rethink this as
+				// the Defer feature matures.
+				l.Error(
+					"error handling defer abort in checkpoint",
+					"error", err,
+					"step_id", sanitizeLogValue(op.ID),
+					"run_id", md.ID.RunID.String(),
+				)
+			}
 
 		default:
 			// Return an error
@@ -462,6 +607,19 @@ func (c checkpointer) checkpointAsyncSteps(ctx context.Context, input AsyncCheck
 	}
 
 	return nil
+}
+
+// stepOutputSize returns the total byte size of all StepRun/Step outputs in ops.
+func stepOutputSize(ops []state.GeneratorOpcode) int {
+	total := 0
+	for _, op := range ops {
+		if op.Op == enums.OpcodeStepRun || op.Op == enums.OpcodeStep {
+			if out, err := op.Output(); err == nil {
+				total += len(out)
+			}
+		}
+	}
+	return total
 }
 
 func (c checkpointer) runContext(md state.Metadata, fn *inngest.Function) execution.RunContext {
@@ -563,7 +721,7 @@ func (c checkpointer) processMetadata(
 	}
 
 	for _, spanMd := range metadataEntries {
-		if err := spanMd.Validate(); err != nil {
+		if err := spanMd.ValidateAllowed(); err != nil {
 			l.Warn("invalid metadata in checkpoint step",
 				"error", err,
 				"run_id", md.ID.RunID,

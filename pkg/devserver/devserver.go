@@ -36,6 +36,7 @@ import (
 	"github.com/inngest/inngest/pkg/coreapi"
 	"github.com/inngest/inngest/pkg/cqrs"
 	"github.com/inngest/inngest/pkg/cqrs/base_cqrs"
+	cqrsmanager "github.com/inngest/inngest/pkg/cqrs/manager"
 	dbpkg "github.com/inngest/inngest/pkg/db"
 	"github.com/inngest/inngest/pkg/db/driverhelp"
 	dbpostgres "github.com/inngest/inngest/pkg/db/postgres"
@@ -90,7 +91,7 @@ const (
 	DefaultPollInterval = 5
 	DefaultQueueWorkers = 100
 
-	DefaultConnectGatewayPort      = 8289
+	DefaultConnectGatewayPort      = connect.DefaultGatewayPort
 	DefaultConnectGatewayGRPCPort  = 50052
 	DefaultConnectExecutorGRPCPort = 50053
 
@@ -182,18 +183,11 @@ func start(ctx context.Context, opts StartOpts) error {
 
 	services := []service.Service{}
 
-	db, err := base_cqrs.New(ctx, base_cqrs.BaseCQRSOptions{
-		Persist:     opts.Persist,
-		PostgresURI: opts.PostgresURI,
-		Directory:   opts.SQLiteDir,
-	})
-	if err != nil {
-		return err
-	}
-
 	if opts.Tick == 0 {
 		opts.Tick = DefaultTickDuration
 	}
+
+	var err error
 
 	// Initialize the devserver
 	var adapter interface {
@@ -201,11 +195,22 @@ func start(ctx context.Context, opts StartOpts) error {
 		Helpers() driverhelp.DialectHelpers
 	}
 	if opts.PostgresURI != "" {
+		db, err := dbpostgres.Open(ctx, dbpostgres.Options{URI: opts.PostgresURI})
+		if err != nil {
+			return err
+		}
 		adapter = dbpostgres.New(db)
 	} else {
+		db, err := dbsqlite.Open(ctx, dbsqlite.Options{
+			Persist:   opts.Persist,
+			Directory: opts.SQLiteDir,
+		})
+		if err != nil {
+			return err
+		}
 		adapter = dbsqlite.New(db)
 	}
-	dbcqrs := base_cqrs.NewCQRS(adapter)
+	dbcqrs := cqrsmanager.New(adapter)
 	hd := base_cqrs.NewHistoryDriver(adapter)
 	loader := dbcqrs.(state.FunctionLoader)
 
@@ -343,16 +348,6 @@ func start(ctx context.Context, opts StartOpts) error {
 		return fmt.Errorf("could not create constraint API: %w", err)
 	}
 
-	// Wrap the manager in the in-process constraint cache so the dev server
-	// matches production shape. Min TTL 1s, max TTL 3min.
-	cachedCM := constraintapi.NewConstraintCache(
-		constraintapi.WithConstraintCacheClock(clockwork.NewRealClock()),
-		constraintapi.WithConstraintCacheManager(cm),
-		constraintapi.WithConstraintCacheEnable(func(ctx context.Context, accountID, envID, functionID uuid.UUID) (enable bool, minTTL, maxTTL time.Duration) {
-			return true, time.Second, 3 * time.Minute
-		}),
-	)
-
 	queueOpts := []queue.QueueOpt{
 		queue.WithRunMode(runMode),
 		queue.WithIdempotencyTTL(time.Hour),
@@ -382,9 +377,9 @@ func start(ctx context.Context, opts StartOpts) error {
 			return queue.PartitionPausedInfo{}
 		}),
 		queue.WithConditionalTracer(conditionalQueueTracer),
-		queue.WithCapacityManager(cachedCM),
+		queue.WithCapacityManager(cm),
 		queue.WithAcquireCapacityLeaseOnBacklogRefill(true),
-		queue.WithCapacityManager(cachedCM),
+		queue.WithCapacityManager(cm),
 		queue.WithAcquireCapacityLeaseOnBacklogRefill(true),
 	}
 
@@ -397,20 +392,12 @@ func start(ctx context.Context, opts StartOpts) error {
 	}
 
 	queueShard := redis_state.NewQueueShard(consts.DefaultQueueShardName, unshardedClient.Queue(), queueOpts...)
-	shardSelector := func(ctx context.Context, _ uuid.UUID, _ *string) (queue.QueueShard, error) {
-		return queueShard, nil
+	shardRegistry, err := queue.NewSingleShardRegistry(queueShard)
+	if err != nil {
+		return fmt.Errorf("could not create shard registry: %w", err)
 	}
 
-	rq, err := queue.New(
-		ctx,
-		"queue",
-		queueShard,
-		map[string]queue.QueueShard{
-			consts.DefaultQueueShardName: queueShard,
-		},
-		shardSelector,
-		queueOpts...,
-	)
+	rq, err := queue.New(ctx, "queue", shardRegistry, queueOpts...)
 	if err != nil {
 		return fmt.Errorf("could not create queue: %w", err)
 	}
@@ -420,13 +407,26 @@ func start(ctx context.Context, opts StartOpts) error {
 	// Create the batch manager. In production, a second BatchClient can be provided
 	// to enable zero-downtime migration between Redis clusters via
 	// batch.NewMigratingBatchManager.
-	batcher := batch.NewRedisBatchManager(shardedClient.Batch(), rq, batch.WithLogger(l))
-	debouncer := debounce.NewRedisDebouncer(unshardedClient.Debounce(), queueShard, rq)
-	croner := cron.NewRedisCronManager(queueShard, rq, l)
+	//
+	// EXPERIMENTAL_SPLIT_BATCH_PARTITION_BY_FUNCTION controls the
+	// schedule-batch routing experiment: when "true", schedule-batch jobs go to
+	// a function-scoped system partition; otherwise they share the global
+	// schedule-batch partition.
+	splitBatchPartitionByFunction := os.Getenv("EXPERIMENTAL_SPLIT_BATCH_PARTITION_BY_FUNCTION") == "true"
+	batchOpts := []batch.RedisBatchManagerOpt{batch.WithLogger(l)}
+	if splitBatchPartitionByFunction {
+		batchOpts = append(batchOpts, batch.WithSplitBatchPartitionByFunction(func(_ context.Context, _ uuid.UUID) bool {
+			return true
+		}))
+	}
+	batcher := batch.NewRedisBatchManager(shardedClient.Batch(), rq, batchOpts...)
+	debouncer, err := debounce.NewDebouncer(shardRegistry, queueShard.Name(), rq)
+	if err != nil {
+		return fmt.Errorf("could not create debounce manager: %w", err)
+	}
+	croner := cron.NewManager(queueShard, rq, l)
 
-	sn := singleton.New(ctx, map[string]*redis_state.QueueClient{
-		consts.DefaultQueueShardName: unshardedClient.Queue(),
-	}, shardSelector)
+	sn := singleton.New(ctx, shardRegistry)
 
 	conditionalConnectTracer := itrace.NewConditionalTracer(itrace.ConnectTracer(), itrace.AlwaysTrace)
 
@@ -548,8 +548,7 @@ func start(ctx context.Context, opts StartOpts) error {
 		executor.WithDebouncer(debouncer),
 		executor.WithSingletonManager(sn),
 		executor.WithBatcher(batcher),
-		executor.WithAssignedQueueShard(queueShard),
-		executor.WithShardSelector(shardSelector),
+		executor.WithShardRegistry(shardRegistry),
 		executor.WithTraceReader(dbcqrs),
 		executor.WithRealtimeConfig(executor.ExecutorRealtimeConfig{
 			Secret:     consts.DevServerRealtimeJWTSecret,
@@ -560,7 +559,7 @@ func start(ctx context.Context, opts StartOpts) error {
 		executor.WithAllowStepMetadata(func(ctx context.Context, acctID uuid.UUID) bool {
 			return enableStepMetadata
 		}),
-		executor.WithCapacityManager(cachedCM),
+		executor.WithCapacityManager(cm),
 		executor.WithSemaphoreManager(semaphores),
 		executor.WithUseConstraintAPI(func(ctx context.Context, accountID uuid.UUID) (enable bool) {
 			return true
@@ -586,7 +585,7 @@ func start(ctx context.Context, opts StartOpts) error {
 		executor.WithServiceDebouncer(debouncer),
 		executor.WithServiceCroner(croner),
 		executor.WithServiceLogger(l),
-		executor.WithServiceShardSelector(shardSelector),
+		executor.WithServiceShardRegistry(shardRegistry),
 		executor.WithServicePublisher(pb),
 		executor.WithServiceEnableKeyQueues(func(ctx context.Context, acctID uuid.UUID) bool {
 			return enableKeyQueues
@@ -656,15 +655,15 @@ func start(ctx context.Context, opts StartOpts) error {
 		caching := apiv1.NewCacheMiddleware(cache)
 
 		apiv1.AddRoutes(r, apiv1.Opts{
-			AuthMiddleware:     authn.SigningKeyMiddleware(opts.SigningKey),
-			CachingMiddleware:  caching,
-			FunctionReader:     ds.Data,
-			JobQueueReader:     ds.Queue.(queue.JobQueueReader),
-			Executor:           ds.Executor,
-			Queue:              rq,
-			QueueShardSelector: shardSelector,
-			Broadcaster:        broadcaster,
-			TraceReader:        ds.Data,
+			AuthMiddleware:    authn.SigningKeyMiddleware(opts.SigningKey),
+			CachingMiddleware: caching,
+			FunctionReader:    ds.Data,
+			JobQueueReader:    ds.Queue.(queue.JobQueueReader),
+			Executor:          ds.Executor,
+			Queue:             rq,
+			QueueShards:       shardRegistry,
+			Broadcaster:       broadcaster,
+			TraceReader:       ds.Data,
 
 			AppCreator:        dbcqrs,
 			FunctionCreator:   dbcqrs,
@@ -719,6 +718,8 @@ func start(ctx context.Context, opts StartOpts) error {
 		SigningKeysProvider: apiv2.NewSigningKeysProvider(opts.SigningKey),
 		EventKeysProvider:   apiv2.NewEventKeysProvider(opts.EventKeys),
 		Functions:           NewFunctionProvider(dbcqrs),
+		FunctionRuns:        NewFunctionRunReader(dbcqrs),
+		FunctionTraces:      NewFunctionTraceReader(dbcqrs),
 		Executor:            exec,
 		EventPublisher:      runner,
 	}
@@ -748,10 +749,10 @@ func start(ctx context.Context, opts StartOpts) error {
 
 	if testapi.ShouldEnable() {
 		mounts = append(mounts, api.Mount{At: "/test", Handler: testapi.New(testapi.Options{
-			QueueShardSelector: shardSelector,
-			Queue:              rq,
-			Executor:           exec,
-			StateManager:       smv2,
+			QueueShards:  shardRegistry,
+			Queue:        rq,
+			Executor:     exec,
+			StateManager: smv2,
 			ResetAll: func() {
 				// Only flush in-memory clusters if they exist
 				if shardedCluster != nil {
@@ -792,14 +793,13 @@ func start(ctx context.Context, opts StartOpts) error {
 			Queue:           rq,
 			State:           ds.State,
 			Cron:            croner,
-			ShardSelector:   shardSelector,
+			ShardRegistry:   shardRegistry,
 			Port:            ds.Opts.DebugAPIPort,
 			PauseManager:    pauseMgr,
-			CapacityManager: cachedCM,
-			// Dependencies for batching, singleton, and debounce insights
-			BatchManager:   batcher,
-			SingletonStore: sn,
-			Debouncer:      debouncer,
+			CapacityManager: cm,
+			// Dependencies for batching and debounce insights
+			BatchManager: batcher,
+			Debouncer:    debouncer,
 		}))
 	}
 

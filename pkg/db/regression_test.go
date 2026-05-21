@@ -16,7 +16,7 @@ import (
 	gqlmodels "github.com/inngest/inngest/pkg/coreapi/graph/models"
 	gqlresolvers "github.com/inngest/inngest/pkg/coreapi/graph/resolvers"
 	"github.com/inngest/inngest/pkg/cqrs"
-	"github.com/inngest/inngest/pkg/cqrs/base_cqrs"
+	cqrsmanager "github.com/inngest/inngest/pkg/cqrs/manager"
 	"github.com/inngest/inngest/pkg/db"
 	"github.com/inngest/inngest/pkg/db/driverhelp"
 	dbsqlite "github.com/inngest/inngest/pkg/db/sqlite"
@@ -330,6 +330,7 @@ func TestFunctionRunWithoutFinish(t *testing.T) {
 
 	ctx := context.Background()
 	q := adapter.Q()
+
 	runID := ulid.Make()
 	eventID := ulid.Make()
 	now := time.Now().UTC()
@@ -373,6 +374,819 @@ func TestFunctionRunWithoutFinish(t *testing.T) {
 	assert.Equal(t, runID, tb[0].FunctionRun.RunID)
 	assert.False(t, tb[0].FunctionFinish.Status.Valid)
 	assert.False(t, tb[0].FunctionFinish.Output.Valid)
+}
+
+// TestGetFunctionRunFinishesByRunIDsMultiple reproduces a sqlc slice-generation
+// bug on Postgres: the generated query at pkg/db/postgres/sqlc/queries.sql.go
+// contains a literal "WHERE run_id IN ($1)" placeholder instead of the
+// "/*SLICE:run_ids*/?" marker, so the runtime parameter expansion is a no-op
+// and pgx rejects multi-ID calls with "mismatched param and argument count".
+// See GitHub issue #3551 — a sibling query (DeleteFunctionsByIDs) was previously
+// fixed via sqlc regeneration but this call site was missed.
+func TestGetFunctionRunFinishesByRunIDsMultiple(t *testing.T) {
+	adapter, cleanup := newTestAdapter(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	q := adapter.Q()
+
+	runIDs := []ulid.ULID{ulid.Make(), ulid.Make(), ulid.Make()}
+	for i, runID := range runIDs {
+		require.NoError(t, q.InsertFunctionFinish(ctx, db.InsertFunctionFinishParams{
+			RunID:              runID,
+			Status:             sql.NullString{String: "completed", Valid: true},
+			Output:             sql.NullString{String: fmt.Sprintf(`{"i":%d}`, i), Valid: true},
+			CompletedStepCount: sql.NullInt64{Int64: 1, Valid: true},
+			CreatedAt:          sql.NullTime{Time: time.Now().UTC(), Valid: true},
+		}))
+	}
+
+	t.Run("single run id", func(t *testing.T) {
+		finishes, err := q.GetFunctionRunFinishesByRunIDs(ctx, []ulid.ULID{runIDs[0]})
+		require.NoError(t, err)
+		assert.Len(t, finishes, 1)
+	})
+
+	t.Run("multiple run ids", func(t *testing.T) {
+		finishes, err := q.GetFunctionRunFinishesByRunIDs(ctx, runIDs)
+		require.NoError(t, err, "multi-id query must not fail on the sqlc slice expansion")
+		assert.Len(t, finishes, len(runIDs))
+	})
+}
+
+// TestDeleteFunctionsByIDsHandlesDuplicateRows exercises the cross-product of
+// GitHub issues #3551 and #3556:
+//
+//   - #3556 left the functions table without a PRIMARY KEY on id, so duplicate
+//     rows can accumulate during repeated syncs on self-hosted deployments.
+//   - #3551 broke DeleteFunctionsByIDs whenever its input slice had more than
+//     one element — which is exactly what the sync loop in pkg/devserver/api.go
+//     produces when GetFunctionsByAppInternalID returns duplicate rows for the
+//     same id. PR #3614 fixed DeleteFunctionsByIDs on main by switching to
+//     ANY(@ids::text[]). This test guards that fix against regression and
+//     verifies the end-to-end archive semantics when duplicates exist.
+//
+// If a future migration adds PRIMARY KEY (id) to functions (#3556 fix), the
+// duplicate-row scenario becomes structurally unreachable; the test skips
+// itself in that case rather than failing.
+func TestDeleteFunctionsByIDsHandlesDuplicateRows(t *testing.T) {
+	adapter, cleanup := newTestAdapter(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	conn := adapter.Conn()
+	q := adapter.Q()
+
+	appID := uuid.New()
+	_, err := q.UpsertApp(ctx, db.UpsertAppParams{
+		ID:          appID,
+		Name:        "dup-fn-app",
+		SdkLanguage: "go",
+		SdkVersion:  "1.0.0",
+		Status:      "active",
+		Checksum:    "checksum-dup",
+		Url:         "https://example.com/inngest",
+	})
+	require.NoError(t, err)
+
+	fnID := uuid.New()
+
+	// Seed two functions with the same id via raw SQL. This bypasses any
+	// future uniqueness constraints — legacy self-hosted deployments can
+	// already have duplicates from before #3556 is fixed.
+	var insertSQL string
+	switch adapter.Dialect() {
+	case db.DialectPostgres:
+		insertSQL = `INSERT INTO functions (id, app_id, name, slug, config) VALUES ($1, $2, $3, $4, $5)`
+	default:
+		insertSQL = `INSERT INTO functions (id, app_id, name, slug, config) VALUES (?, ?, ?, ?, ?)`
+	}
+
+	_, err = conn.ExecContext(ctx, insertSQL,
+		fnID.String(), appID.String(), "dup-a", "dup-slug", `{}`)
+	require.NoError(t, err, "first insert of the function must succeed")
+
+	_, err = conn.ExecContext(ctx, insertSQL,
+		fnID.String(), appID.String(), "dup-b", "dup-slug", `{}`)
+	if err != nil {
+		t.Skipf("functions table now enforces uniqueness on id; duplicate-row scenario is no longer reachable: %v", err)
+	}
+
+	// Sanity: two active rows exist for the same id.
+	active, err := q.GetAppFunctions(ctx, appID)
+	require.NoError(t, err)
+	dupCount := 0
+	for _, fn := range active {
+		if fn.ID == fnID {
+			dupCount++
+		}
+	}
+	require.Equal(t, 2, dupCount, "expected two duplicate rows to be seeded")
+
+	// Simulates the sync delete path in devserver/api.go. When rows duplicate,
+	// the deletes slice ends up with the same id listed multiple times —
+	// exactly the input that broke DeleteFunctionsByIDs pre-PR #3614.
+	require.NoError(t, q.DeleteFunctionsByIDs(ctx, []uuid.UUID{fnID, fnID}),
+		"delete must succeed when the slice contains duplicate ids matching multiple rows")
+
+	// All duplicates are archived.
+	active, err = q.GetAppFunctions(ctx, appID)
+	require.NoError(t, err)
+	for _, fn := range active {
+		assert.NotEqual(t, fnID, fn.ID, "found unarchived duplicate after delete")
+	}
+}
+
+// TestFunctionUniqueActiveAppSlug verifies that an active function (archived_at
+// IS NULL) is unique per (app_id, slug). This guards against the same class of
+// duplicate-row corruption that #3556 surfaced: without the partial unique
+// index, two distinct function rows can claim the same slug within an app, and
+// downstream lookups (GetAppFunctionsBySlug, sync deletes) silently misbehave.
+//
+// Once the row is archived the constraint releases — re-syncing the same slug
+// after a soft-delete must succeed.
+func TestFunctionUniqueActiveAppSlug(t *testing.T) {
+	adapter, cleanup := newTestAdapter(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	q := adapter.Q()
+
+	appID := uuid.New()
+	_, err := q.UpsertApp(ctx, db.UpsertAppParams{
+		ID:          appID,
+		Name:        "unique-slug-app",
+		SdkLanguage: "go",
+		SdkVersion:  "1.0.0",
+		Status:      "active",
+		Checksum:    "checksum-unique-slug",
+		Url:         "https://example.com/inngest",
+	})
+	require.NoError(t, err)
+
+	first := uuid.New()
+	_, err = q.UpsertFunction(ctx, db.UpsertFunctionParams{
+		ID:        first,
+		AppID:     appID,
+		Name:      "fn-a",
+		Slug:      "fn-shared-slug",
+		Config:    `{}`,
+		CreatedAt: time.Now().UTC(),
+	})
+	require.NoError(t, err)
+
+	t.Run("duplicate active slug rejected", func(t *testing.T) {
+		_, err := q.UpsertFunction(ctx, db.UpsertFunctionParams{
+			ID:        uuid.New(),
+			AppID:     appID,
+			Name:      "fn-b",
+			Slug:      "fn-shared-slug",
+			Config:    `{}`,
+			CreatedAt: time.Now().UTC(),
+		})
+		require.Error(t, err, "second active function with same (app_id, slug) must fail")
+		assert.Contains(t, strings.ToLower(err.Error()), "unique")
+	})
+
+	t.Run("different slug same app allowed", func(t *testing.T) {
+		_, err := q.UpsertFunction(ctx, db.UpsertFunctionParams{
+			ID:        uuid.New(),
+			AppID:     appID,
+			Name:      "fn-c",
+			Slug:      "fn-distinct-slug",
+			Config:    `{}`,
+			CreatedAt: time.Now().UTC(),
+		})
+		require.NoError(t, err)
+	})
+
+	t.Run("same slug different app allowed", func(t *testing.T) {
+		otherAppID := uuid.New()
+		_, err := q.UpsertApp(ctx, db.UpsertAppParams{
+			ID:          otherAppID,
+			Name:        "unique-slug-app-2",
+			SdkLanguage: "go",
+			SdkVersion:  "1.0.0",
+			Status:      "active",
+			Checksum:    "checksum-other-app",
+			Url:         "https://example.com/inngest-2",
+		})
+		require.NoError(t, err)
+
+		_, err = q.UpsertFunction(ctx, db.UpsertFunctionParams{
+			ID:        uuid.New(),
+			AppID:     otherAppID,
+			Name:      "fn-d",
+			Slug:      "fn-shared-slug",
+			Config:    `{}`,
+			CreatedAt: time.Now().UTC(),
+		})
+		require.NoError(t, err)
+	})
+
+	t.Run("archived row releases the slug", func(t *testing.T) {
+		require.NoError(t, q.DeleteFunctionsByIDs(ctx, []uuid.UUID{first}))
+
+		_, err := q.UpsertFunction(ctx, db.UpsertFunctionParams{
+			ID:        uuid.New(),
+			AppID:     appID,
+			Name:      "fn-replacement",
+			Slug:      "fn-shared-slug",
+			Config:    `{}`,
+			CreatedAt: time.Now().UTC(),
+		})
+		require.NoError(t, err, "after archiving the prior row, slug must be reusable")
+	})
+}
+
+// TestAppUniqueActiveName verifies that an active app (archived_at IS NULL)
+// is unique per non-empty name. This is the schema-level guarantee that
+// register()'s UpsertAppByName relies on for adoption: with the partial
+// unique index in place, a re-sync from a customer upgrading across the
+// v1.15 seed flip (URL -> AppName) cannot insert a parallel row.
+//
+// Empty names are deliberately excluded so the placeholder paths (-u
+// startup, autodiscovery, UI add-by-URL) can keep multiple unreachable
+// rows for distinct URLs.
+func TestAppUniqueActiveName(t *testing.T) {
+	adapter, cleanup := newTestAdapter(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	q := adapter.Q()
+
+	first := uuid.New()
+	_, err := q.UpsertApp(ctx, db.UpsertAppParams{
+		ID:          first,
+		Name:        "uniq-app",
+		SdkLanguage: "go",
+		SdkVersion:  "1.0.0",
+		Status:      "active",
+		Checksum:    "checksum-uniq-app",
+		Url:         "https://example.com/inngest",
+	})
+	require.NoError(t, err)
+
+	t.Run("duplicate active name rejected", func(t *testing.T) {
+		_, err := q.UpsertApp(ctx, db.UpsertAppParams{
+			ID:          uuid.New(),
+			Name:        "uniq-app",
+			SdkLanguage: "go",
+			SdkVersion:  "1.0.0",
+			Status:      "active",
+			Checksum:    "checksum-uniq-app-2",
+			Url:         "https://example.com/inngest-2",
+		})
+		require.Error(t, err, "second active app with same name must fail")
+		assert.Contains(t, strings.ToLower(err.Error()), "unique")
+	})
+
+	t.Run("multiple empty names allowed", func(t *testing.T) {
+		// Distinct unreachable placeholders keyed by different URLs must
+		// coexist; the partial index excludes name=''.
+		_, err := q.UpsertApp(ctx, db.UpsertAppParams{
+			ID:          uuid.New(),
+			Name:        "",
+			SdkLanguage: "",
+			SdkVersion:  "",
+			Status:      "",
+			Checksum:    "",
+			Url:         "https://example.com/placeholder-a",
+		})
+		require.NoError(t, err)
+		_, err = q.UpsertApp(ctx, db.UpsertAppParams{
+			ID:          uuid.New(),
+			Name:        "",
+			SdkLanguage: "",
+			SdkVersion:  "",
+			Status:      "",
+			Checksum:    "",
+			Url:         "https://example.com/placeholder-b",
+		})
+		require.NoError(t, err)
+	})
+
+	t.Run("archived row reserves the name against UpsertApp with a fresh id", func(t *testing.T) {
+		// Archive the previously-created row. The new index covers archived
+		// rows too (predicate is just `name <> ''`), so a fresh INSERT with
+		// the same name but a different id must fail. UpsertAppByName is the
+		// supported way to re-take an archived name; that path is covered in
+		// TestUpsertAppByNameRevivesArchivedRow below.
+		require.NoError(t, q.DeleteApp(ctx, first))
+
+		_, err := q.UpsertApp(ctx, db.UpsertAppParams{
+			ID:          uuid.New(),
+			Name:        "uniq-app",
+			SdkLanguage: "go",
+			SdkVersion:  "1.0.0",
+			Status:      "active",
+			Checksum:    "checksum-uniq-app-replacement",
+			Url:         "https://example.com/inngest-replacement",
+		})
+		require.Error(t, err, "UpsertApp with a fresh id must collide with the archived row's name")
+		assert.Contains(t, strings.ToLower(err.Error()), "unique")
+	})
+}
+
+// TestAppsNameUniqueKeyMigrationDedup exercises the dedup step of the
+// apps_name_unique_key migration: drop the index that the migration created
+// on boot, seed same-name rows that would violate the relaxed predicate,
+// re-run the dedup SQL + recreate the index, and check which row survived
+// with its name intact.
+//
+// Tiebreaker order under test:
+//   1. Active wins over archived.
+//   2. Same status: more active functions wins.
+//   3. Same function count: newer created_at wins.
+//   4. Same created_at: higher id wins.
+//
+// Losers get their name suffixed with their id (so the unique index no
+// longer collides) and archived_at is forced non-null.
+func TestAppsNameUniqueKeyMigrationDedup(t *testing.T) {
+	runDedup := func(t *testing.T, conn *sql.DB, dialect db.Dialect) {
+		t.Helper()
+		var ddl string
+		switch dialect {
+		case db.DialectPostgres:
+			ddl = `
+WITH fn_counts AS (
+    SELECT app_id, COUNT(*) AS n
+    FROM functions
+    WHERE archived_at IS NULL
+    GROUP BY app_id
+),
+ranked AS (
+    SELECT a.id,
+           ROW_NUMBER() OVER (
+               PARTITION BY a.name
+               ORDER BY (a.archived_at IS NULL) DESC,
+                        COALESCE(fc.n, 0) DESC,
+                        a.created_at DESC,
+                        a.id DESC
+           ) AS rn
+    FROM apps a
+    LEFT JOIN fn_counts fc ON fc.app_id = a.id
+    WHERE a.name <> ''
+)
+UPDATE apps
+SET archived_at = COALESCE(archived_at, NOW()),
+    name       = name || ' (id:' || id::text || ')'
+WHERE id IN (SELECT id FROM ranked WHERE rn > 1);`
+		case db.DialectSQLite:
+			ddl = `
+WITH fn_counts AS (
+    SELECT app_id, COUNT(*) AS n
+    FROM functions
+    WHERE archived_at IS NULL
+    GROUP BY app_id
+),
+ranked AS (
+    SELECT a.id,
+           ROW_NUMBER() OVER (
+               PARTITION BY a.name
+               ORDER BY (a.archived_at IS NULL) DESC,
+                        COALESCE(fc.n, 0) DESC,
+                        a.created_at DESC,
+                        a.id DESC
+           ) AS rn
+    FROM apps a
+    LEFT JOIN fn_counts fc ON fc.app_id = a.id
+    WHERE a.name <> ''
+)
+UPDATE apps
+SET archived_at = COALESCE(archived_at, datetime('now')),
+    name       = name || ' (id:' || id || ')'
+WHERE id IN (SELECT id FROM ranked WHERE rn > 1);`
+		}
+		_, err := conn.Exec(ddl)
+		require.NoError(t, err)
+	}
+
+	// dropAndRecreateIndex drops apps_name_unique_key (created on boot by the
+	// 000006/000004 migration), lets the caller seed pre-dedup state, then the
+	// caller calls runDedup + recreates the index via this helper to mirror
+	// the migration's order.
+	dropIndex := func(t *testing.T, conn *sql.DB) {
+		t.Helper()
+		_, err := conn.Exec(`DROP INDEX apps_name_unique_key`)
+		require.NoError(t, err)
+	}
+	createIndex := func(t *testing.T, conn *sql.DB) {
+		t.Helper()
+		_, err := conn.Exec(`CREATE UNIQUE INDEX apps_name_unique_key ON apps (name) WHERE name <> ''`)
+		require.NoError(t, err)
+	}
+
+	seedApp := func(t *testing.T, adapter db.Adapter, ctx context.Context, name string, createdAt time.Time, archived bool) uuid.UUID {
+		t.Helper()
+		id := uuid.New()
+		_, err := adapter.Q().UpsertApp(ctx, db.UpsertAppParams{
+			ID:          id,
+			Name:        name,
+			SdkLanguage: "go",
+			SdkVersion:  "1.0.0",
+			Status:      "active",
+			Checksum:    fmt.Sprintf("checksum-%s", id),
+			Url:         fmt.Sprintf("https://example.com/%s", id),
+		})
+		require.NoError(t, err)
+		// Override created_at + archived_at so the dedup ordering is
+		// deterministic across all backends; UpsertApp doesn't expose those.
+		stmt := `UPDATE apps SET created_at = $1, archived_at = $2 WHERE id = $3`
+		if adapter.Dialect() == db.DialectSQLite {
+			stmt = `UPDATE apps SET created_at = ?, archived_at = ? WHERE id = ?`
+		}
+		var archivedAt interface{}
+		if archived {
+			archivedAt = createdAt
+		}
+		_, err = adapter.Conn().Exec(stmt, createdAt, archivedAt, id)
+		require.NoError(t, err)
+		return id
+	}
+
+	seedFn := func(t *testing.T, adapter db.Adapter, ctx context.Context, appID uuid.UUID, slug string) {
+		t.Helper()
+		_, err := adapter.Q().UpsertFunction(ctx, db.UpsertFunctionParams{
+			ID:        uuid.New(),
+			AppID:     appID,
+			Name:      slug,
+			Slug:      slug,
+			Config:    `{}`,
+			CreatedAt: time.Now().UTC(),
+		})
+		require.NoError(t, err)
+	}
+
+	t.Run("active wins over archived regardless of function count", func(t *testing.T) {
+		adapter, cleanup := newTestAdapter(t)
+		defer cleanup()
+		ctx := context.Background()
+		conn := adapter.Conn()
+		dropIndex(t, conn)
+
+		// Archived row has more functions, but the active row should still
+		// survive with its name intact.
+		olderActive := seedApp(t, adapter, ctx, "shared", time.Now().Add(-2*time.Hour).UTC(), false)
+		newerArchived := seedApp(t, adapter, ctx, "shared", time.Now().Add(-1*time.Hour).UTC(), true)
+		seedFn(t, adapter, ctx, newerArchived, "slug-a")
+		seedFn(t, adapter, ctx, newerArchived, "slug-b")
+
+		runDedup(t, conn, adapter.Dialect())
+		createIndex(t, conn)
+
+		winner, err := adapter.Q().GetAppByID(ctx, olderActive)
+		require.NoError(t, err)
+		require.Equal(t, "shared", winner.Name, "active row must keep its name")
+		require.False(t, winner.ArchivedAt.Valid)
+
+		loser, err := adapter.Q().GetAppByID(ctx, newerArchived)
+		require.NoError(t, err)
+		require.True(t, strings.HasPrefix(loser.Name, "shared (id:"), "archived loser must be renamed with its id, got %q", loser.Name)
+		require.True(t, loser.ArchivedAt.Valid, "archived loser stays archived")
+	})
+
+	t.Run("among actives, more active functions wins", func(t *testing.T) {
+		adapter, cleanup := newTestAdapter(t)
+		defer cleanup()
+		ctx := context.Background()
+		conn := adapter.Conn()
+		dropIndex(t, conn)
+
+		// Newer row is empty; older row has functions — older should win.
+		olderWithFns := seedApp(t, adapter, ctx, "shared", time.Now().Add(-2*time.Hour).UTC(), false)
+		newerEmpty := seedApp(t, adapter, ctx, "shared", time.Now().Add(-1*time.Hour).UTC(), false)
+		seedFn(t, adapter, ctx, olderWithFns, "slug-a")
+		seedFn(t, adapter, ctx, olderWithFns, "slug-b")
+		seedFn(t, adapter, ctx, olderWithFns, "slug-c")
+
+		runDedup(t, conn, adapter.Dialect())
+		createIndex(t, conn)
+
+		winner, err := adapter.Q().GetAppByID(ctx, olderWithFns)
+		require.NoError(t, err)
+		require.Equal(t, "shared", winner.Name)
+		require.False(t, winner.ArchivedAt.Valid)
+
+		loser, err := adapter.Q().GetAppByID(ctx, newerEmpty)
+		require.NoError(t, err)
+		require.True(t, strings.HasPrefix(loser.Name, "shared (id:"), "newer-empty loser must be renamed, got %q", loser.Name)
+		require.True(t, loser.ArchivedAt.Valid, "newer-empty loser must be force-archived")
+	})
+
+	t.Run("among actives with same function count, newer created_at wins", func(t *testing.T) {
+		adapter, cleanup := newTestAdapter(t)
+		defer cleanup()
+		ctx := context.Background()
+		conn := adapter.Conn()
+		dropIndex(t, conn)
+
+		older := seedApp(t, adapter, ctx, "shared", time.Now().Add(-2*time.Hour).UTC(), false)
+		newer := seedApp(t, adapter, ctx, "shared", time.Now().Add(-1*time.Hour).UTC(), false)
+		// Same function count (zero).
+
+		runDedup(t, conn, adapter.Dialect())
+		createIndex(t, conn)
+
+		winner, err := adapter.Q().GetAppByID(ctx, newer)
+		require.NoError(t, err)
+		require.Equal(t, "shared", winner.Name)
+		require.False(t, winner.ArchivedAt.Valid)
+
+		loser, err := adapter.Q().GetAppByID(ctx, older)
+		require.NoError(t, err)
+		require.True(t, strings.HasPrefix(loser.Name, "shared (id:"), "older loser must be renamed, got %q", loser.Name)
+		require.True(t, loser.ArchivedAt.Valid)
+	})
+
+	t.Run("non-conflicting rows are untouched", func(t *testing.T) {
+		adapter, cleanup := newTestAdapter(t)
+		defer cleanup()
+		ctx := context.Background()
+		conn := adapter.Conn()
+		dropIndex(t, conn)
+
+		// Two distinct names, plus a placeholder (name=""), plus a single
+		// archived row with no peer.
+		alpha := seedApp(t, adapter, ctx, "alpha", time.Now().Add(-1*time.Hour).UTC(), false)
+		beta := seedApp(t, adapter, ctx, "beta", time.Now().Add(-1*time.Hour).UTC(), false)
+		placeholder := seedApp(t, adapter, ctx, "", time.Now().Add(-1*time.Hour).UTC(), false)
+		lonelyArchived := seedApp(t, adapter, ctx, "gamma", time.Now().Add(-1*time.Hour).UTC(), true)
+
+		runDedup(t, conn, adapter.Dialect())
+		createIndex(t, conn)
+
+		for _, id := range []uuid.UUID{alpha, beta, placeholder, lonelyArchived} {
+			got, err := adapter.Q().GetAppByID(ctx, id)
+			require.NoError(t, err)
+			require.NotContains(t, got.Name, "(id:", "non-conflicting row %s must keep its name", id)
+		}
+	})
+}
+
+// TestUpsertAppByNameAdoptsLegacyURLKeyedRow exercises the partial-index
+// upsert path that fixes the v1.13 -> v1.19 orphaning bug. A pre-existing
+// row keyed by sha1(URL) (the pre-v1.15 deterministic id) must be adopted
+// in place when register() upserts by name with a fresh sha1(AppName) id;
+// the existing row's id stays, only the mutable fields are refreshed.
+func TestUpsertAppByNameAdoptsLegacyURLKeyedRow(t *testing.T) {
+	adapter, cleanup := newTestAdapter(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	q := adapter.Q()
+
+	// Pre-populate the legacy row (id derived from URL).
+	legacyID := uuid.New()
+	_, err := q.UpsertApp(ctx, db.UpsertAppParams{
+		ID:          legacyID,
+		Name:        "adopt-me",
+		SdkLanguage: "go",
+		SdkVersion:  "0.0.1",
+		Status:      "ok",
+		Checksum:    "old-checksum",
+		Url:         "https://example.com/legacy",
+	})
+	require.NoError(t, err)
+
+	// Re-sync via UpsertAppByName with a fresh "candidate" id.
+	candidateID := uuid.New()
+	got, err := q.UpsertAppByName(ctx, db.UpsertAppParams{
+		ID:          candidateID,
+		Name:        "adopt-me",
+		SdkLanguage: "go",
+		SdkVersion:  "1.0.0",
+		Status:      "ok",
+		Checksum:    "new-checksum",
+		Url:         "https://example.com/legacy",
+	})
+	require.NoError(t, err)
+
+	// The returning id is the legacy one — the candidate is ignored on
+	// conflict. Mutable fields are refreshed.
+	require.Equal(t, legacyID, got.ID, "existing row's id must be preserved on name conflict")
+	require.Equal(t, "1.0.0", got.SdkVersion)
+	require.Equal(t, "new-checksum", got.Checksum)
+}
+
+// TestUpsertAppByNameRevivesArchivedRow covers the archive-then-resync flow:
+// a previously-archived app with this name must be revived in place when
+// register() upserts by name, preserving the original id (so any external
+// references — history, function_runs, etc. — keep resolving). The relaxed
+// partial-index predicate (WHERE name <> '', no archived_at clause) is what
+// makes the arbiter find archived rows so ON CONFLICT DO UPDATE archived_at
+// = NULL can re-activate them.
+func TestUpsertAppByNameRevivesArchivedRow(t *testing.T) {
+	adapter, cleanup := newTestAdapter(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	q := adapter.Q()
+
+	originalID := uuid.New()
+	_, err := q.UpsertApp(ctx, db.UpsertAppParams{
+		ID:          originalID,
+		Name:        "revive-me",
+		SdkLanguage: "go",
+		SdkVersion:  "1.0.0",
+		Status:      "active",
+		Checksum:    "pre-archive-checksum",
+		Url:         "https://example.com/revive",
+	})
+	require.NoError(t, err)
+	require.NoError(t, q.DeleteApp(ctx, originalID))
+
+	// Confirm it really is archived: GetAppByName filters archived rows.
+	missing, err := q.GetAppByName(ctx, "revive-me")
+	require.ErrorIs(t, err, sql.ErrNoRows)
+	require.Nil(t, missing)
+
+	candidateID := uuid.New()
+	revived, err := q.UpsertAppByName(ctx, db.UpsertAppParams{
+		ID:          candidateID,
+		Name:        "revive-me",
+		SdkLanguage: "go",
+		SdkVersion:  "2.0.0",
+		Status:      "active",
+		Checksum:    "post-revive-checksum",
+		Url:         "https://example.com/revive",
+	})
+	require.NoError(t, err)
+
+	require.Equal(t, originalID, revived.ID, "revive must reuse the archived row's id")
+	require.False(t, revived.ArchivedAt.Valid, "archived_at must be cleared on revive")
+	require.Equal(t, "2.0.0", revived.SdkVersion)
+	require.Equal(t, "post-revive-checksum", revived.Checksum)
+
+	// And the active-row lookup now finds it again.
+	active, err := q.GetAppByName(ctx, "revive-me")
+	require.NoError(t, err)
+	require.Equal(t, originalID, active.ID)
+}
+
+// TestUpsertAppPreservesNameOnEmptyClobber covers the upstream defect that
+// turns the v1.13 row into a name="" placeholder before re-sync arrives:
+// service.go:315 (the -u startup loop) and the autodiscovery / UI add-by-URL
+// paths upsert with name="" to set/clear the unreachable error. The query
+// now skips the name assignment when excluded.name is empty so a real app's
+// name is never erased by re-pinging the same id.
+func TestUpsertAppPreservesNameOnEmptyClobber(t *testing.T) {
+	adapter, cleanup := newTestAdapter(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	q := adapter.Q()
+
+	id := uuid.New()
+	_, err := q.UpsertApp(ctx, db.UpsertAppParams{
+		ID:          id,
+		Name:        "real-app",
+		SdkLanguage: "go",
+		SdkVersion:  "1.0.0",
+		Status:      "active",
+		Checksum:    "real-checksum",
+		Url:         "https://example.com/real",
+	})
+	require.NoError(t, err)
+
+	// Mimic the placeholder upsert: empty name, error set.
+	_, err = q.UpsertApp(ctx, db.UpsertAppParams{
+		ID:    id,
+		Name:  "",
+		Url:   "https://example.com/real",
+		Error: sql.NullString{Valid: true, String: "unreachable"},
+	})
+	require.NoError(t, err)
+
+	got, err := q.GetAppByID(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, "real-app", got.Name, "placeholder upsert must not blank a real name")
+	require.True(t, got.Error.Valid, "error should be set by the placeholder upsert")
+	require.Equal(t, "unreachable", got.Error.String)
+}
+
+// TestInsertFunctionIdempotentOnSameID covers the resync path: the sync loop
+// uses GetFunctionByInternalUUID to decide between UpsertFunction and
+// UpdateFunctionConfig, but UpsertFunction must still tolerate being called
+// twice with the same id without surfacing a primary-key violation. With
+// PRIMARY KEY (id) now enforced (#3556), the old "INSERT and ignore duplicate"
+// behavior would break resyncs; ON CONFLICT (id) DO UPDATE keeps the row
+// reachable and refreshes its config + clears archived_at.
+func TestInsertFunctionIdempotentOnSameID(t *testing.T) {
+	adapter, cleanup := newTestAdapter(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	q := adapter.Q()
+
+	appID := uuid.New()
+	_, err := q.UpsertApp(ctx, db.UpsertAppParams{
+		ID:          appID,
+		Name:        "idempotent-app",
+		SdkLanguage: "go",
+		SdkVersion:  "1.0.0",
+		Status:      "active",
+		Checksum:    "checksum-idempotent",
+		Url:         "https://example.com/idempotent",
+	})
+	require.NoError(t, err)
+
+	fnID := uuid.New()
+	createdAt := time.Now().UTC()
+
+	first, err := q.UpsertFunction(ctx, db.UpsertFunctionParams{
+		ID:        fnID,
+		AppID:     appID,
+		Name:      "fn-original",
+		Slug:      "fn-original-slug",
+		Config:    `{"v":1}`,
+		CreatedAt: createdAt,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "fn-original", first.Name)
+
+	// Soft-delete via the same code path the sync loop uses.
+	require.NoError(t, q.DeleteFunctionsByIDs(ctx, []uuid.UUID{fnID}))
+
+	// Resync: same id, refreshed config. Must not fail on the primary key.
+	second, err := q.UpsertFunction(ctx, db.UpsertFunctionParams{
+		ID:        fnID,
+		AppID:     appID,
+		Name:      "fn-refreshed",
+		Slug:      "fn-original-slug",
+		Config:    `{"v":2}`,
+		CreatedAt: time.Now().UTC(),
+	})
+	require.NoError(t, err, "UpsertFunction must be idempotent on id to support resyncs")
+	assert.Equal(t, "fn-refreshed", second.Name)
+	assert.JSONEq(t, `{"v":2}`, second.Config)
+	assert.False(t, second.ArchivedAt.Valid, "resync must clear archived_at")
+	assert.WithinDuration(t, createdAt, second.CreatedAt, time.Second,
+		"resync must preserve original created_at — it is not in the DO UPDATE SET clause")
+}
+
+// TestUpsertFunctionRejectsSlugRenameIntoExistingSlug guards the most likely
+// real-world failure mode introduced by the partial unique index: a resync
+// renames an existing function's slug to one already claimed by another
+// active function in the same app. Pre-index this produced silent corruption
+// (two active rows with the same slug). With the index, the ON CONFLICT (id)
+// path fires for the renamed row, attempts to UPDATE its slug, and must hit
+// the partial unique violation instead of silently succeeding.
+func TestUpsertFunctionRejectsSlugRenameIntoExistingSlug(t *testing.T) {
+	adapter, cleanup := newTestAdapter(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	q := adapter.Q()
+
+	appID := uuid.New()
+	_, err := q.UpsertApp(ctx, db.UpsertAppParams{
+		ID:          appID,
+		Name:        "rename-conflict-app",
+		SdkLanguage: "go",
+		SdkVersion:  "1.0.0",
+		Status:      "active",
+		Checksum:    "checksum-rename-conflict",
+		Url:         "https://example.com/rename-conflict",
+	})
+	require.NoError(t, err)
+
+	// Two active functions: A claims "slug-a", B claims "slug-b".
+	idA := uuid.New()
+	_, err = q.UpsertFunction(ctx, db.UpsertFunctionParams{
+		ID:        idA,
+		AppID:     appID,
+		Name:      "fn-a",
+		Slug:      "slug-a",
+		Config:    `{}`,
+		CreatedAt: time.Now().UTC(),
+	})
+	require.NoError(t, err)
+
+	idB := uuid.New()
+	_, err = q.UpsertFunction(ctx, db.UpsertFunctionParams{
+		ID:        idB,
+		AppID:     appID,
+		Name:      "fn-b",
+		Slug:      "slug-b",
+		Config:    `{}`,
+		CreatedAt: time.Now().UTC(),
+	})
+	require.NoError(t, err)
+
+	// Resync B with the slug A already owns. ON CONFLICT (id) fires, the
+	// UPDATE attempts slug = "slug-a", and the partial unique index must
+	// reject it rather than silently producing two active "slug-a" rows.
+	_, err = q.UpsertFunction(ctx, db.UpsertFunctionParams{
+		ID:        idB,
+		AppID:     appID,
+		Name:      "fn-b-renamed",
+		Slug:      "slug-a",
+		Config:    `{}`,
+		CreatedAt: time.Now().UTC(),
+	})
+	require.Error(t, err, "renaming B's slug into A's must fail the partial unique index")
+	assert.Contains(t, strings.ToLower(err.Error()), "unique")
 }
 
 func TestEventBatchRoundTrip(t *testing.T) {
@@ -728,7 +1542,7 @@ func TestEventListFiltering(t *testing.T) {
 func newSQLiteTestAdapter(t *testing.T) (db.Adapter, func()) {
 	t.Helper()
 
-	conn, err := base_cqrs.New(t.Context(), base_cqrs.BaseCQRSOptions{
+	conn, err := dbsqlite.Open(t.Context(), dbsqlite.Options{
 		Persist: false,
 		ForTest: true,
 	})
@@ -745,7 +1559,7 @@ func newTestManagerAndResolverCtx(t *testing.T) (cqrs.Manager, context.Context, 
 	helperAdapter, ok := adapter.(adapterWithHelpers)
 	require.True(t, ok, "test adapter must expose dialect helpers")
 
-	manager := base_cqrs.NewCQRS(helperAdapter)
+	manager := cqrsmanager.New(helperAdapter)
 	ctx := gqlloader.ToCtx(context.Background(), gqlloader.NewLoaders(gqlloader.LoaderParams{DB: manager}))
 	return manager, ctx, cleanup
 }
@@ -779,6 +1593,7 @@ func sqlitePrimaryKeyDuplicateCases() []struct {
 	}{
 		{name: "apps.id", tableName: "apps", values: specs["apps"]},
 		{name: "event_batches.id", tableName: "event_batches", values: specs["event_batches"]},
+		{name: "functions.id", tableName: "functions", values: specs["functions"]},
 		{name: "trace_runs.run_id", tableName: "trace_runs", values: specs["trace_runs"]},
 		{name: "queue_snapshot_chunks.snapshot_id_chunk_id", tableName: "queue_snapshot_chunks", values: specs["queue_snapshot_chunks"]},
 		{name: "worker_connections.id_app_name", tableName: "worker_connections", values: specs["worker_connections"]},

@@ -71,6 +71,7 @@ var Attrs = struct {
 	StepAttempt      attr[*int]
 	StepMaxAttempts  attr[*int]
 	StepCodeLocation attr[*string]
+	StepType         attr[*enums.StepType]
 	// StepInput is the data that has been explicitly captured as input for a
 	// step. This data may not be stored with the span when it hits a store,
 	// and instead may be removed to be stored separately.
@@ -124,6 +125,8 @@ var Attrs = struct {
 	StepGatewayResponseOutputSizeBytes attr[*int]
 
 	// HTTP (serve) attributes
+	RequestID          attr[*string]
+	JobID              attr[*string]
 	RequestURL         attr[*string]
 	ResponseHeaders    attr[*headers.Compact]
 	ResponseStatusCode attr[*int]
@@ -180,6 +183,8 @@ var Attrs = struct {
 	DurableEndpointModeChangedAt:       TimeAttr("run.durable_endpoint.mode_changed_at"),
 	IsFunctionOutput:                   BoolAttr("is.function.output"),
 	QueuedAt:                           TimeAttr("queued_at"),
+	RequestID:                          StringAttr("request.id"),
+	JobID:                              StringAttr("job.id"),
 	RequestURL:                         StringAttr("request.url"),
 	ResponseHeaders:                    JsonAttr[headers.Compact]("response.headers"),
 	ResponseOutputSize:                 IntAttr("response.output_size"),
@@ -209,6 +214,7 @@ var Attrs = struct {
 	StepOutput:                         StringAttr("step.output"),
 	StepOutputRef:                      StringAttr("step.output_ref"),
 	StepRunType:                        StringAttr("step.run.type"),
+	StepType:                           TextAttr[enums.StepType]("step.type"),
 	ExperimentName:                     StringAttr("inngest.experiment.name"),
 	ExperimentStepID:                   StringAttr("inngest.experiment.step_id"),
 	ExperimentVariant:                  StringAttr("inngest.experiment.variant"),

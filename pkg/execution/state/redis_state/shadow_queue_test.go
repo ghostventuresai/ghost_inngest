@@ -1341,11 +1341,13 @@ func TestConstraintLifecycleReporting(t *testing.T) {
 	// This was the last unit of account + function concurrency, so we should see function concurrency as the constraint
 	require.Equal(t, enums.QueueConstraintFunctionConcurrency, limitingConstraint)
 
-	testLifecycles.lock.Lock()
-	require.Equal(t, 0, testLifecycles.acctConcurrency[accountID1])
-	require.Equal(t, 0, testLifecycles.fnConcurrency[fnID1])
-	require.Equal(t, 0, testLifecycles.fnConcurrency[fnID2])
-	testLifecycles.lock.Unlock()
+	require.EventuallyWithT(t, func(t *assert.CollectT) {
+		testLifecycles.lock.Lock()
+		assert.Equal(t, 0, testLifecycles.acctConcurrency[accountID1])
+		assert.Equal(t, 1, testLifecycles.fnConcurrency[fnID1])
+		assert.Equal(t, 0, testLifecycles.fnConcurrency[fnID2])
+		testLifecycles.lock.Unlock()
+	}, 1*time.Second, 100*time.Millisecond)
 
 	require.Equal(t, 1, len(cmLifecycles.AcquireCalls))
 	cmLifecycles.Reset()
@@ -1367,7 +1369,7 @@ func TestConstraintLifecycleReporting(t *testing.T) {
 		testLifecycles.lock.Lock()
 		assert.Equal(t, 1, len(cmLifecycles.AcquireCalls))
 		assert.Equal(t, 0, testLifecycles.acctConcurrency[accountID1], "expected account not to be hit")
-		assert.Equal(t, 1, testLifecycles.fnConcurrency[fnID1], "expected fn1 to be hit once", fnID1, testLifecycles.fnConcurrency)
+		assert.Equal(t, 2, testLifecycles.fnConcurrency[fnID1], "expected fn1 to be hit twice", fnID1, testLifecycles.fnConcurrency)
 		assert.Equal(t, 0, testLifecycles.fnConcurrency[fnID2], "expected fn2 not to be hit")
 		testLifecycles.lock.Unlock()
 	}, 1*time.Second, 100*time.Millisecond)
@@ -1388,7 +1390,7 @@ func TestConstraintLifecycleReporting(t *testing.T) {
 	require.EventuallyWithT(t, func(t *assert.CollectT) {
 		testLifecycles.lock.Lock()
 		assert.Equal(t, 1, testLifecycles.acctConcurrency[accountID1])
-		assert.Equal(t, 1, testLifecycles.fnConcurrency[fnID1])
+		assert.Equal(t, 2, testLifecycles.fnConcurrency[fnID1])
 		assert.Equal(t, 0, testLifecycles.fnConcurrency[fnID2])
 		testLifecycles.lock.Unlock()
 	}, 1*time.Second, 100*time.Millisecond)
@@ -1571,19 +1573,19 @@ func TestBacklogRefillSetCapacityLease(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 3, len(res.RefilledItems))
 
-	loaded, err := q.ItemByID(ctx, shard, item1.ID)
+	loaded, err := q.LoadQueueItem(ctx, shard.Name(), item1.ID)
 	require.NoError(t, err)
 	require.Equal(t, loaded.ID, item1.ID)
 	require.NotNil(t, loaded.CapacityLease)
 	require.Equal(t, capacityLeaseID, loaded.CapacityLease.LeaseID)
 
-	loaded, err = q.ItemByID(ctx, shard, item2.ID)
+	loaded, err = q.LoadQueueItem(ctx, shard.Name(), item2.ID)
 	require.NoError(t, err)
 	require.Equal(t, loaded.ID, item2.ID)
 	require.NotNil(t, loaded.CapacityLease)
 	require.Equal(t, capacityLeaseID2, loaded.CapacityLease.LeaseID)
 
-	loaded, err = q.ItemByID(ctx, shard, item3.ID)
+	loaded, err = q.LoadQueueItem(ctx, shard.Name(), item3.ID)
 	require.NoError(t, err)
 	require.Equal(t, loaded.ID, item3.ID)
 	require.NotNil(t, loaded.CapacityLease)

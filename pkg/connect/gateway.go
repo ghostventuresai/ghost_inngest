@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,9 +27,9 @@ import (
 	"github.com/inngest/inngest/pkg/util"
 	connectpb "github.com/inngest/inngest/proto/gen/connect/v1"
 	"github.com/oklog/ulid/v2"
+	"github.com/sourcegraph/conc/pool"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
@@ -59,6 +60,14 @@ func isConnectionClosedErr(err error) bool {
 	return errors.As(err, &closeErr)
 }
 
+func isWebSocketReadLimitErr(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	return strings.Contains(err.Error(), "read limited at")
+}
+
 func (c *connectGatewaySvc) closeWithConnectError(ws *websocket.Conn, serr *connecterrors.SocketError) {
 	// reason must be limited to 125 bytes and should not be dynamic,
 	// so we restrict it to the known syscodes to prevent unintentional overflows
@@ -87,6 +96,13 @@ type connectionHandler struct {
 
 	remoteAddr string
 
+	// controlCh carries high-priority messages (heartbeats, pause, ready).
+	// dataCh carries data messages (replies, acks, lease extensions).
+	// Separate consumer goroutines service each channel so control messages
+	// are never queued behind slow data handlers.
+	controlCh chan *connectpb.ConnectMessage
+	dataCh    chan *connectpb.ConnectMessage
+
 	// draining is set to true when a WORKER_PAUSE message is received.
 	// Once set, heartbeats must not reset the connection status to READY.
 	draining atomic.Bool
@@ -104,11 +120,16 @@ type connectionHandler struct {
 	// Forward blocks until the ACK arrives or times out.
 	pendingAcks sync.Map // requestID -> chan struct{}
 
+	consecutiveConnStatusUpdateFailures atomic.Int64
+
 	lastHeartbeatLock       sync.Mutex
 	lastHeartbeatReceivedAt time.Time
 
 	lastStatusLock       sync.Mutex
 	lastStatusReceivedAt time.Time
+
+	connectionStatus   connectpb.ConnectionStatus
+	connectionStatusOK bool
 }
 
 func (c *connectionHandler) setLastHeartbeat(time time.Time) {
@@ -133,6 +154,88 @@ func (c *connectionHandler) getLastStatus() time.Time {
 	c.lastStatusLock.Lock()
 	defer c.lastStatusLock.Unlock()
 	return c.lastStatusReceivedAt
+}
+
+func (c *connectionHandler) bindConnectionLogger(conn *state.Connection) {
+	c.log = c.log.With(connectionLogAttrs(conn)...)
+}
+
+func connectionLogAttrs(conn *state.Connection) []any {
+	if conn == nil {
+		return nil
+	}
+
+	attrs := []any{
+		"account_id", conn.AccountID.String(),
+		"env_id", conn.EnvID.String(),
+		"connection_id", conn.ConnectionId.String(),
+		"worker_ip", util.SanitizeLogField(conn.WorkerIP),
+	}
+
+	if conn.Data != nil {
+		attrs = append(attrs,
+			"instance_id", util.SanitizeLogField(conn.Data.GetInstanceId()),
+			"sdk_language", conn.Data.GetSdkLanguage(),
+			"sdk_version", conn.Data.GetSdkVersion(),
+			"sdk_platform", conn.Data.GetPlatform(),
+			"sdk_framework", conn.Data.GetFramework(),
+			"worker_environment", conn.Data.GetEnvironment(),
+			"worker_manual_readiness_ack", conn.Data.GetWorkerManualReadinessAck(),
+			"max_worker_concurrency", conn.Data.GetMaxWorkerConcurrency(),
+			"app_names", conn.AppNames(),
+			"app_count", len(conn.Data.GetApps()),
+		)
+
+		system := conn.Data.GetSystemAttributes()
+		attrs = append(attrs,
+			"worker_cpu_cores", system.GetCpuCores(),
+			"worker_mem_bytes", system.GetMemBytes(),
+			"worker_os", system.GetOs(),
+		)
+	}
+
+	groupHashes := make([]string, 0, len(conn.Groups))
+	for groupHash := range conn.Groups {
+		groupHashes = append(groupHashes, groupHash)
+	}
+	sort.Strings(groupHashes)
+
+	attrs = append(attrs, "worker_group_hashes", groupHashes)
+
+	return attrs
+}
+
+func (c *connectionHandler) logConnStatus(status connectpb.ConnectionStatus, reason string, attrs ...any) {
+	c.updateLock.Lock()
+	defer c.updateLock.Unlock()
+
+	c.logConnStatusLocked(status, reason, attrs...)
+}
+
+func (c *connectionHandler) logConnStatusLocked(status connectpb.ConnectionStatus, reason string, attrs ...any) {
+	previous := c.connectionStatus
+	previousOK := c.connectionStatusOK
+	c.connectionStatus = status
+	c.connectionStatusOK = true
+
+	from := ""
+	if previousOK {
+		from = previous.String()
+	}
+
+	logAttrs := []any{
+		"from", from,
+		"to", status.String(),
+		"reason", reason,
+	}
+	logAttrs = append(logAttrs, attrs...)
+
+	if !previousOK || previous != status {
+		c.log.Debug("worker connection status transition", logAttrs...)
+		return
+	}
+
+	c.log.Trace("worker connection status refreshed", logAttrs...)
 }
 
 var ErrDraining = connecterrors.SocketError{
@@ -198,6 +301,8 @@ func (c *connectGatewaySvc) Handler() http.Handler {
 			updateLock:     sync.Mutex{},
 			remoteAddr:     remoteAddr,
 			stopForwarding: make(chan struct{}),
+			controlCh:      make(chan *connectpb.ConnectMessage, 10),
+			dataCh:         make(chan *connectpb.ConnectMessage, 50),
 		}
 
 		closeReason := connectpb.WorkerDisconnectReason_UNEXPECTED.String()
@@ -271,17 +376,6 @@ func (c *connectGatewaySvc) Handler() http.Handler {
 			return
 		}
 
-		instanceId := ""
-		if conn.Data != nil {
-			instanceId = conn.Data.InstanceId
-		}
-		ch.log = ch.log.With(
-			"account_id", conn.AccountID,
-			"env_id", conn.EnvID,
-			"conn_id", conn.ConnectionId,
-			"instance_id", util.SanitizeLogField(instanceId),
-			"worker_ip", util.SanitizeLogField(conn.WorkerIP))
-
 		workerDrainedCtx, notifyWorkerDrained := context.WithCancel(context.Background())
 		defer notifyWorkerDrained()
 
@@ -297,7 +391,7 @@ func (c *connectGatewaySvc) Handler() http.Handler {
 			}
 
 			// If gateway is shutting down, we must immediately start the draining process
-			ch.log.Debug("context done, starting draining process")
+			ch.log.Debug("context done, starting draining process", "active_connections", c.connectionCount.Count())
 
 			// Mark connection as draining in-memory to prevent subsequent
 			// heartbeats from marking it as ready, but do NOT update Redis
@@ -321,7 +415,7 @@ func (c *connectGatewaySvc) Handler() http.Handler {
 			})
 			if err != nil {
 				// Can't tell the worker so we mark as DRAINING immediately.
-				if statusErr := ch.updateConnStatus(connectpb.ConnectionStatus_DRAINING); statusErr != nil {
+				if statusErr := ch.updateConnStatus(connectpb.ConnectionStatus_DRAINING, "gateway drain started after failed closing write", "err", err); statusErr != nil {
 					ch.log.ReportError(statusErr, "could not update connection status after context done")
 				}
 				ch.stopForwardingOnce.Do(func() { close(ch.stopForwarding) })
@@ -340,7 +434,7 @@ func (c *connectGatewaySvc) Handler() http.Handler {
 				ch.log.Debug("timed out waiting for drain ack, marking connection as draining")
 			}
 
-			if statusErr := ch.updateConnStatus(connectpb.ConnectionStatus_DRAINING); statusErr != nil {
+			if statusErr := ch.updateConnStatus(connectpb.ConnectionStatus_DRAINING, "gateway drain completed or timed out", "drain_ack_wait_ms", time.Since(drainStart).Milliseconds()); statusErr != nil {
 				ch.log.ReportError(statusErr, "could not update connection status after drain ack")
 			}
 			ch.stopForwardingOnce.Do(func() { close(ch.stopForwarding) })
@@ -364,6 +458,7 @@ func (c *connectGatewaySvc) Handler() http.Handler {
 		defer func() {
 			// Ensure receiveRouterMessagesFromGRPC exits on any disconnect.
 			ch.stopForwardingOnce.Do(func() { close(ch.stopForwarding) })
+			ch.logConnStatus(connectpb.ConnectionStatus_DISCONNECTED, "connection cleanup", "close_reason", *closeReasonPtr.Load())
 
 			// This is a transactional operation, it should always complete regardless of context cancellation
 			err := c.stateManager.DeleteConnection(context.Background(), conn.EnvID, conn.ConnectionId)
@@ -431,7 +526,7 @@ func (c *connectGatewaySvc) Handler() http.Handler {
 			}
 
 			// upsert connection to update WorkerGroups map
-			if err := c.stateManager.UpsertConnection(context.Background(), conn, connectpb.ConnectionStatus_CONNECTED, time.Now()); err != nil {
+			if err := ch.updateConnStatus(connectpb.ConnectionStatus_CONNECTED, "worker groups synced"); err != nil {
 				ch.log.ReportError(err, "updating connection state after sync failed")
 				c.closeWithConnectError(ws, &connecterrors.SocketError{
 					SysCode:    syscode.CodeConnectInternal,
@@ -477,6 +572,8 @@ func (c *connectGatewaySvc) Handler() http.Handler {
 
 		eg := errgroup.Group{}
 		eg.Go(func() error {
+			// Unblock consumer goroutines as soon as this is over
+			defer cancelRunLoopContext()
 			for {
 				// We already handle context cancellations in a goroutine above.
 				// If we timed out the read loop, the connection would be closed. This is bad because
@@ -485,7 +582,7 @@ func (c *connectGatewaySvc) Handler() http.Handler {
 				err := wsproto.Read(runLoopCtx, ws, &msg)
 				if err != nil {
 					// immediately stop routing messages to this connection
-					if err := ch.updateConnStatus(connectpb.ConnectionStatus_DISCONNECTING); err != nil {
+					if err := ch.updateConnStatus(connectpb.ConnectionStatus_DISCONNECTING, "websocket read loop ended", "err", err); err != nil {
 						ch.log.ReportError(err, "could not update connection status after read error")
 					}
 
@@ -539,8 +636,9 @@ func (c *connectGatewaySvc) Handler() http.Handler {
 
 					// Unfortunately, the websocket library does not expose a proper error when the size limit is reached,
 					// so we have to check the error message instead. This should rarely happen.
-					if strings.HasPrefix(err.Error(), "read limited at") {
+					if isWebSocketReadLimitErr(err) {
 						setCloseReason(connectpb.WorkerDisconnectReason_MESSAGE_TOO_LARGE.String())
+						ch.log.Warn("worker WebSocket message exceeded read limit", "max_bytes", consts.MaxSDKResponseBodySize, "err", err)
 						return nil
 					}
 
@@ -562,10 +660,56 @@ func (c *connectGatewaySvc) Handler() http.Handler {
 					Tags:    tags,
 				})
 
-				serr := ch.handleIncomingWebSocketMessage(&msg)
-				if serr != nil {
-					c.closeWithConnectError(ws, serr)
-					return serr
+				switch msg.Kind {
+				case connectpb.GatewayMessageType_WORKER_HEARTBEAT,
+					connectpb.GatewayMessageType_WORKER_PAUSE,
+					connectpb.GatewayMessageType_WORKER_READY:
+					select {
+					case ch.controlCh <- &msg:
+					case <-runLoopCtx.Done():
+						return nil
+					}
+				default:
+					select {
+					case ch.dataCh <- &msg:
+					case <-runLoopCtx.Done():
+						return nil
+					}
+				}
+			}
+		})
+
+		// dedicated goroutine for heartbeats, pause, and ready
+		eg.Go(func() error {
+			for {
+				select {
+				case <-runLoopCtx.Done():
+					return nil
+				case msg := <-ch.controlCh:
+					if serr := ch.handleIncomingWebSocketMessage(msg); serr != nil {
+						c.closeWithConnectError(ws, serr)
+						cancelRunLoopContext()
+						return serr
+					}
+				}
+			}
+		})
+
+		eg.Go(func() error {
+			p := pool.New().WithErrors().WithFirstError().WithMaxGoroutines(5)
+			for {
+				select {
+				case <-runLoopCtx.Done():
+					return p.Wait()
+				case msg := <-ch.dataCh:
+					p.Go(func() error {
+						if serr := ch.handleIncomingWebSocketMessage(msg); serr != nil {
+							c.closeWithConnectError(ws, serr)
+							cancelRunLoopContext()
+							return serr
+						}
+						return nil
+					})
 				}
 			}
 		})
@@ -621,7 +765,7 @@ func (c *connectGatewaySvc) Handler() http.Handler {
 			}
 
 			// Mark connection as ready to receive traffic unless we require manual client ready signal (optional)
-			err = c.stateManager.UpsertConnection(ctx, conn, connectpb.ConnectionStatus_READY, time.Now())
+			err = ch.updateConnStatus(connectpb.ConnectionStatus_READY, "automatic readiness")
 			if err != nil {
 				if ctx.Err() != nil {
 					c.closeDraining(ws)
@@ -700,414 +844,6 @@ func (c *connectGatewaySvc) Handler() http.Handler {
 			return
 		}
 	})
-}
-
-func (c *connectionHandler) handleIncomingWebSocketMessage(msg *connectpb.ConnectMessage) *connecterrors.SocketError {
-	c.log.Trace("received WebSocket message", "kind", msg.Kind.String())
-
-	switch msg.Kind {
-	case connectpb.GatewayMessageType_WORKER_READY:
-		// Do not allow marking worker as ready when gateway is draining
-		if c.svc.isDraining.Load() {
-			c.log.Warn("ignoring worker ready as svc is draining",
-				"instance_id", c.conn.Data.InstanceId,
-				"env_id", c.conn.EnvID.String(),
-				"account_id", c.conn.AccountID.String(),
-				"gateway_id", c.conn.GatewayId.String(),
-				"connection_id", c.conn.ConnectionId.String(),
-				"conn_draining", c.draining.Load(),
-			)
-
-			return &ErrDraining
-		}
-
-		// Check if connection itself is already marked as draining
-		if c.draining.Load() {
-			c.log.Warn("ignoring worker ready as connection is marked as draining")
-
-			// Connection is draining, so don't reset status to READY.
-			return nil
-		}
-
-		err := c.updateConnStatus(connectpb.ConnectionStatus_READY)
-		if err != nil {
-			// TODO Should we actually close the connection here?
-			return &connecterrors.SocketError{
-				SysCode:    syscode.CodeConnectInternal,
-				StatusCode: websocket.StatusInternalError,
-				Msg:        "could not update connection status",
-			}
-		}
-
-		// Refresh worker capacity TTL if set
-		if c.conn.Data.InstanceId == "" {
-			// No instance ID, no capacity TTL to refresh
-			return &connecterrors.SocketError{
-				SysCode:    syscode.CodeConnectInternal,
-				StatusCode: websocket.StatusInternalError,
-				Msg:        "missing instanceId for connect message",
-			}
-		}
-
-		// Refresh worker capacity TTL if capacity is set
-		if err := c.svc.stateManager.WorkerCapacityOnHeartbeat(context.Background(), c.conn.EnvID, c.conn.Data.InstanceId); err != nil {
-			// Log but don't fail the heartbeat if TTL refresh fails
-			c.log.ReportError(err, "failed to refresh worker capacity TTL on heartbeat",
-				logger.WithErrorReportTags(map[string]string{
-					"instance_id":   util.SanitizeLogField(c.conn.Data.InstanceId),
-					"env_id":        c.conn.EnvID.String(),
-					"account_id":    c.conn.AccountID.String(),
-					"gateway_id":    c.conn.GatewayId.String(),
-					"connection_id": c.conn.ConnectionId.String(),
-				}))
-		}
-
-		for _, l := range c.svc.lifecycles {
-			go l.OnReady(context.Background(), c.conn)
-		}
-
-		c.log.Debug("marked worker as ready")
-
-		return nil
-	case connectpb.GatewayMessageType_WORKER_HEARTBEAT:
-		// Always allow heartbeats
-
-		// Don't reset status to READY if the connection or service is draining.
-		status := connectpb.ConnectionStatus_READY
-		if c.svc.isDraining.Load() || c.draining.Load() {
-			status = connectpb.ConnectionStatus_DRAINING
-
-			c.log.Warn("worker heartbeat received during draining sequence",
-				"conn_draining", c.draining.Load(),
-				"svc_draining", c.svc.isDraining.Load(),
-			)
-		}
-
-		err := c.updateConnStatus(status)
-		if err != nil {
-
-			c.log.ReportError(err, "failed to update connection status after heartbeat")
-
-			// TODO Should we actually close the connection here?
-			return &connecterrors.SocketError{
-				SysCode:    syscode.CodeConnectInternal,
-				StatusCode: websocket.StatusInternalError,
-				Msg:        "could not update connection status",
-			}
-		}
-
-		// Refresh worker capacity TTL if set
-		if c.conn.Data.InstanceId == "" {
-			// No instance ID, no capacity TTL to refresh
-			return &connecterrors.SocketError{
-				SysCode:    syscode.CodeConnectInternal,
-				StatusCode: websocket.StatusInternalError,
-				Msg:        "missing instanceId for connect message",
-			}
-		}
-
-		// Refresh worker capacity TTL if capacity is set
-		if err := c.svc.stateManager.WorkerCapacityOnHeartbeat(context.Background(), c.conn.EnvID, c.conn.Data.InstanceId); err != nil {
-			// Log but don't fail the heartbeat if TTL refresh fails
-			c.log.ReportError(err, "failed to refresh worker capacity TTL on heartbeat",
-				logger.WithErrorReportTags(map[string]string{
-					"instance_id":   util.SanitizeLogField(c.conn.Data.InstanceId),
-					"env_id":        c.conn.EnvID.String(),
-					"account_id":    c.conn.AccountID.String(),
-					"gateway_id":    c.conn.GatewayId.String(),
-					"connection_id": c.conn.ConnectionId.String(),
-				}))
-		}
-
-		for _, l := range c.svc.lifecycles {
-			go l.OnHeartbeat(context.Background(), c.conn)
-		}
-
-		// Respond with gateway heartbeat
-		writeCtx, writeCancel := context.WithTimeout(context.Background(), wsWriteTimeout)
-		defer writeCancel()
-		if err := wsproto.Write(writeCtx, c.ws, &connectpb.ConnectMessage{
-			Kind: connectpb.GatewayMessageType_GATEWAY_HEARTBEAT,
-		}); err != nil {
-			// The connection will fail to read and be closed in the read loop
-			return nil
-		}
-
-		c.setLastHeartbeat(time.Now())
-
-		return nil
-	case connectpb.GatewayMessageType_WORKER_STATUS:
-		if time.Since(c.getLastStatus()) < 2*time.Second {
-			c.log.Trace("ignoring WORKER_STATUS, rate limited")
-			return nil
-		}
-		c.setLastStatus(time.Now())
-
-		var data connectpb.WorkerStatusData
-		if err := proto.Unmarshal(msg.Payload, &data); err != nil {
-			c.log.Warn("invalid WORKER_STATUS payload", "err", err)
-			return nil
-		}
-
-		c.log.Debug("worker status received",
-			"in_flight_request_count", len(data.InFlightRequestIds),
-			"in_flight_request_ids", data.InFlightRequestIds,
-			"shutdown_requested", data.ShutdownRequested,
-		)
-		return nil
-	case connectpb.GatewayMessageType_WORKER_PAUSE:
-		// NOTE: Unlike WORKER_READY, we intentionally do
-		// NOT reject WORKER_PAUSE when the gateway is draining. The worker is
-		// signaling that it wants to stop receiving new requests (e.g. graceful
-		// shutdown via SIGTERM). We must honour this by updating the connection
-		// status in Redis to DRAINING so the router stops selecting it.
-		if c.svc.isDraining.Load() {
-			c.log.Warn("worker pause signal received during draining sequence")
-		}
-
-		// Mark as draining before updating Redis so that concurrent heartbeat
-		// messages do not reset the status back to READY.
-		c.draining.Store(true)
-
-		// Update the Redis status to DRAINING so the router stops selecting
-		// this connection for new requests.
-		err := c.updateConnStatus(connectpb.ConnectionStatus_DRAINING)
-		if err != nil {
-			c.log.Error("could not update connection status to DRAINING on WORKER_PAUSE",
-				"err", err,
-			)
-		}
-
-		// Remove from in-memory map to prevent new requests from being forwarded.
-		c.svc.wsConnections.Delete(c.conn.ConnectionId.String())
-		c.stopForwardingOnce.Do(func() { close(c.stopForwarding) })
-
-		for _, l := range c.svc.lifecycles {
-			go l.OnStartDraining(context.Background(), c.conn)
-		}
-
-		return nil
-	case connectpb.GatewayMessageType_WORKER_REQUEST_ACK:
-		{
-			var data connectpb.WorkerRequestAckData
-			if err := proto.Unmarshal(msg.Payload, &data); err != nil {
-				// This should never happen: Failing the ack means we will redeliver the same request even though
-				// the worker already started processing it.
-				return &connecterrors.SocketError{
-					SysCode:    syscode.CodeConnectWorkerRequestAckInvalidPayload,
-					StatusCode: websocket.StatusPolicyViolation,
-					Msg:        "invalid payload in worker request ack",
-				}
-			}
-
-			// Unblock the Forward() call that's waiting for this ACK.
-			if ackCh, ok := c.pendingAcks.LoadAndDelete(data.RequestId); ok {
-				close(ackCh.(chan struct{}))
-			} else {
-				c.log.Warn(
-					"worker request ack received for unknown request ID",
-					"conn_id", c.conn.ConnectionId.String(),
-					"req_id", data.RequestId,
-					"run_id", data.RunId,
-				)
-			}
-
-			// This will be sent exactly once, as the router selected this gateway to handle the request
-			// Even if the gateway is draining, we should ack the message, the SDK will buffer messages and use a new connection to report results
-			grpcClient, err := c.svc.getOrCreateGRPCClient(context.Background(), c.conn.EnvID, data.RequestId)
-			if err != nil {
-				return &connecterrors.SocketError{
-					SysCode:    syscode.CodeConnectInternal,
-					StatusCode: websocket.StatusInternalError,
-					Msg:        "could not create grpc client to ack",
-				}
-			}
-
-			reply, err := grpcClient.Ack(context.Background(), &connectpb.AckMessage{
-				RequestId: data.RequestId,
-				Ts:        timestamppb.Now(),
-			})
-			if err != nil {
-				// This should never happen: Failing the ack means we will redeliver the same request even though
-				// the worker already started processing it.
-				c.log.ReportError(err, "failed to ack message through gRPC")
-				return &connecterrors.SocketError{
-					SysCode:    syscode.CodeConnectInternal,
-					StatusCode: websocket.StatusInternalError,
-					Msg:        "could not ack message through gRPC",
-				}
-			}
-			if !reply.Success {
-				c.log.Warn("failed to ack, executor was likely done with the request")
-			}
-			c.log.Trace("worker acked message",
-				"req_id", data.RequestId,
-				"run_id", data.RunId,
-				"transport", "grpc",
-			)
-
-			// TODO Should we send a reverse ack to the worker to start processing the request?
-
-			return nil
-		}
-	case connectpb.GatewayMessageType_WORKER_REPLY:
-		// Always handle SDK reply, even if gateway is draining
-		err := c.handleSdkReply(context.Background(), msg)
-		if err != nil {
-			c.log.ReportError(err, "could not handle sdk reply")
-			// TODO Should we actually close the connection here?
-			return &connecterrors.SocketError{
-				SysCode:    syscode.CodeConnectInternal,
-				StatusCode: websocket.StatusInternalError,
-				Msg:        "could not handle SDK reply",
-			}
-		}
-	case connectpb.GatewayMessageType_WORKER_REQUEST_EXTEND_LEASE:
-		{
-			var data connectpb.WorkerRequestExtendLeaseData
-			if err := proto.Unmarshal(msg.Payload, &data); err != nil {
-				// This should never happen: Failing the ack means we will redeliver the same request even though
-				// the worker already started processing it.
-				return &connecterrors.SocketError{
-					SysCode:    syscode.CodeConnectWorkerRequestExtendLeaseInvalidPayload,
-					StatusCode: websocket.StatusPolicyViolation,
-					Msg:        "invalid payload in worker request extend lease",
-				}
-			}
-
-			leaseID, err := ulid.Parse(data.LeaseId)
-			if err != nil {
-				return &connecterrors.SocketError{
-					SysCode:    syscode.CodeConnectWorkerRequestExtendLeaseInvalidPayload,
-					StatusCode: websocket.StatusPolicyViolation,
-					Msg:        "invalid lease ID in worker request extend lease payload",
-				}
-			}
-
-			// get worker capacity to check if we have worker limits to enforce
-			workerCap, err := c.svc.stateManager.GetWorkerCapacities(context.Background(), c.conn.EnvID, c.conn.Data.InstanceId)
-			if err != nil {
-				c.log.ReportError(err, "failed to get worker available capacity",
-					logger.WithErrorReportTags(map[string]string{
-						"instance_id": c.conn.Data.InstanceId,
-						"env_id":      c.conn.EnvID.String(),
-					}))
-				return &connecterrors.SocketError{
-					SysCode:    syscode.CodeConnectInternal,
-					StatusCode: websocket.StatusInternalError,
-					Msg:        "failed to get total worker capacity",
-				}
-			}
-			c.log.Trace("worker capacity info before extending lease", "account_id", c.conn.AccountID, "env_id", c.conn.EnvID, "instance_id", c.conn.Data.InstanceId, "worker_total_capacity", workerCap.Total, "worker_available_capacity", workerCap.Available)
-
-			// extend lease with worker capacity limit if set
-			newLeaseID, err := c.svc.stateManager.ExtendRequestLease(context.Background(), c.conn.EnvID, c.conn.Data.InstanceId,
-				data.RequestId, leaseID, consts.ConnectWorkerRequestLeaseDuration, workerCap.IsUnlimited())
-			if err != nil {
-				switch {
-				case errors.Is(err, state.ErrRequestLeaseExpired),
-					errors.Is(err, state.ErrRequestLeased),
-					errors.Is(err, state.ErrRequestLeaseNotFound),
-					errors.Is(err, state.ErrRequestWorkerDoesNotExist):
-
-					c.log.ReportError(err, "lease was claimed by other worker, expired, or worker does not exist",
-						logger.WithErrorReportTags(map[string]string{
-							"req_id":   data.RequestId,
-							"lease_id": leaseID.String(),
-						}))
-
-					// Respond with nack
-					nackPayload, marshalErr := proto.Marshal(&connectpb.WorkerRequestExtendLeaseAckData{
-						RequestId:    data.RequestId,
-						AccountId:    data.AccountId,
-						EnvId:        data.EnvId,
-						AppId:        data.AppId,
-						FunctionSlug: data.FunctionSlug,
-
-						// No new lease ID
-						NewLeaseId: nil,
-					})
-					if marshalErr != nil {
-						// This should never happen
-						return &connecterrors.SocketError{
-							SysCode:    syscode.CodeConnectInternal,
-							StatusCode: websocket.StatusInternalError,
-							Msg:        "failed to marshal nack payload",
-						}
-					}
-
-					nackWriteCtx, nackWriteCancel := context.WithTimeout(context.Background(), wsWriteTimeout)
-					defer nackWriteCancel()
-					if err := wsproto.Write(nackWriteCtx, c.ws, &connectpb.ConnectMessage{
-						Kind:    connectpb.GatewayMessageType_WORKER_REQUEST_EXTEND_LEASE_ACK,
-						Payload: nackPayload,
-					}); err != nil {
-						// The connection will fail to read and be closed in the read loop
-						return nil
-					}
-
-					return nil
-
-				default:
-					c.log.ReportError(err, "unexpected error extending lease",
-						logger.WithErrorReportTags(map[string]string{
-							"req_id":   data.RequestId,
-							"lease_id": leaseID.String(),
-						}))
-
-					// This should never happen
-					return &connecterrors.SocketError{
-						SysCode:    syscode.CodeConnectInternal,
-						StatusCode: websocket.StatusInternalError,
-						Msg:        "unexpected error extending lease",
-					}
-				}
-			}
-
-			var newLeaseIDStr *string
-			if newLeaseID != nil {
-				newLeaseIDStr = proto.String(newLeaseID.String())
-			}
-
-			// Respond with ack
-			ackPayload, marshalErr := proto.Marshal(&connectpb.WorkerRequestExtendLeaseAckData{
-				RequestId:    data.RequestId,
-				AccountId:    data.AccountId,
-				EnvId:        data.EnvId,
-				AppId:        data.AppId,
-				FunctionSlug: data.FunctionSlug,
-				NewLeaseId:   newLeaseIDStr,
-			})
-			if marshalErr != nil {
-				// This should never happen
-				return &connecterrors.SocketError{
-					SysCode:    syscode.CodeConnectInternal,
-					StatusCode: websocket.StatusInternalError,
-					Msg:        "failed to marshal nack payload",
-				}
-			}
-
-			ackWriteCtx, ackWriteCancel := context.WithTimeout(context.Background(), wsWriteTimeout)
-			defer ackWriteCancel()
-			if err := wsproto.Write(ackWriteCtx, c.ws, &connectpb.ConnectMessage{
-				Kind:    connectpb.GatewayMessageType_WORKER_REQUEST_EXTEND_LEASE_ACK,
-				Payload: ackPayload,
-			}); err != nil {
-				// The connection will fail to read and be closed in the read loop
-				return nil
-			}
-
-			c.log.Debug("extended lease for long-running request", "req_id", data.RequestId)
-
-			// Extended lease, all good
-			return nil
-		}
-	default:
-		c.log.Warn("unexpected message kind received", "kind", msg.Kind.String())
-		return nil
-	}
-
-	return nil
 }
 
 func (c *connectionHandler) receiveRouterMessagesFromGRPC(ctx context.Context, onSubscribed chan struct{}) {
@@ -1353,6 +1089,14 @@ func (c *connectionHandler) establishConnection(ctx context.Context) (*state.Con
 			limit = authResp.Entitlements.AppsPerConnection
 		}
 
+		if len(initialMessageData.Apps) == 0 {
+			return nil, &connecterrors.SocketError{
+				SysCode:    syscode.CodeConnectWorkerHelloInvalidPayload,
+				StatusCode: websocket.StatusPolicyViolation,
+				Msg:        "Missing apps in SDK connect message",
+			}
+		}
+
 		if len(initialMessageData.Apps) > limit {
 			return nil, &connecterrors.SocketError{
 				SysCode:    syscode.CodeConnectTooManyAppsPerConnection,
@@ -1365,7 +1109,7 @@ func (c *connectionHandler) establishConnection(ctx context.Context) (*state.Con
 	log := c.log.With(
 		"account_id", authResp.AccountID,
 		"env_id", authResp.EnvID,
-		"conn_id", connectionId.String(),
+		"connection_id", connectionId.String(),
 		"instance_id", util.SanitizeLogField(initialMessageData.InstanceId),
 		"worker_ip", util.SanitizeLogField(c.remoteAddr))
 
@@ -1420,13 +1164,15 @@ func (c *connectionHandler) establishConnection(ctx context.Context) (*state.Con
 		// Used for routing messages to the correct gateway
 		GatewayId: c.svc.gatewayId,
 	}
+	c.conn = &conn
+	c.bindConnectionLogger(&conn)
 
 	{
 		// This is a transactional operation, it should always complete regardless of context cancellation
 
 		// Connection should always be upserted, we don't want inconsistent state
-		if err := c.svc.stateManager.UpsertConnection(context.Background(), &conn, connectpb.ConnectionStatus_CONNECTED, time.Now()); err != nil {
-			log.ReportError(err, "adding connection state failed")
+		if err := c.updateConnStatus(connectpb.ConnectionStatus_CONNECTED, "worker authenticated"); err != nil {
+			c.log.ReportError(err, "adding connection state failed")
 			return nil, &connecterrors.SocketError{
 				SysCode:    syscode.CodeConnectInternal,
 				StatusCode: websocket.StatusInternalError,
@@ -1450,7 +1196,7 @@ func (c *connectionHandler) establishConnection(ctx context.Context) (*state.Con
 			maxConcurrency = *initialMessageData.MaxWorkerConcurrency
 		}
 		if err := c.svc.stateManager.SetWorkerTotalCapacity(context.Background(), authResp.EnvID, initialMessageData.InstanceId, maxConcurrency); err != nil {
-			log.ReportError(err, "failed to set worker capacity")
+			c.log.ReportError(err, "failed to set worker capacity")
 			return nil, &connecterrors.SocketError{
 				SysCode:    syscode.CodeConnectInternal,
 				StatusCode: websocket.StatusInternalError,
@@ -1458,15 +1204,13 @@ func (c *connectionHandler) establishConnection(ctx context.Context) (*state.Con
 			}
 		}
 
-		log.Trace("worker capacity set", "account_id", authResp.AccountID, "env_id", authResp.EnvID, "instance_id", initialMessageData.InstanceId, "max_concurrency", maxConcurrency)
+		c.log.Trace("worker capacity set", "max_concurrency", maxConcurrency)
 
 		// TODO Connection should not be marked as ready to receive traffic until the read loop is set up, sync is handled, and the client optionally sent a ready signal
 		for _, l := range c.svc.lifecycles {
 			go l.OnConnected(context.Background(), &conn)
 		}
 	}
-
-	c.conn = &conn
 
 	return &conn, nil
 }
@@ -1502,12 +1246,12 @@ func (c *connectionHandler) handleSdkReply(ctx context.Context, msg *connectpb.C
 		switch {
 		case err == nil:
 			if _, err := grpcClient.Reply(ctx, &connectpb.ReplyRequest{Data: data}); err != nil {
-				return fmt.Errorf("could not send response through grpc: %w", err)
+				l.Warn("could not fast-track response through grpc, executor will poll buffered response", "err", err)
 			}
 		case errors.Is(err, state.ErrExecutorNotFound):
 			l.Debug("executor not found in lease, reply was likely picked up by polling")
 		default:
-			return err
+			l.Warn("could not create grpc client for sdk reply, executor will poll buffered response", "err", err)
 		}
 	}
 
@@ -1524,16 +1268,22 @@ func (c *connectionHandler) handleSdkReply(ctx context.Context, msg *connectpb.C
 		Kind:    connectpb.GatewayMessageType_WORKER_REPLY_ACK,
 		Payload: replyAck,
 	}); err != nil {
-		return fmt.Errorf("could not send reply ack: %w", err)
+		l.Warn("could not send worker reply ack after response was buffered", "err", err)
 	}
 
 	return nil
 }
 
-func (c *connectionHandler) updateConnStatus(status connectpb.ConnectionStatus) error {
+func (c *connectionHandler) updateConnStatus(status connectpb.ConnectionStatus, reason string, attrs ...any) error {
 	c.updateLock.Lock()
 	defer c.updateLock.Unlock()
 
 	// Always update the connection status, do not use context cancellation
-	return c.svc.stateManager.UpsertConnection(context.Background(), c.conn, status, time.Now())
+	err := c.svc.stateManager.UpsertConnection(context.Background(), c.conn, status, time.Now())
+	if err != nil {
+		return err
+	}
+
+	c.logConnStatusLocked(status, reason, attrs...)
+	return nil
 }

@@ -988,6 +988,7 @@ func TestQueuePeek(t *testing.T) {
 			ia.EnqueuedAt = items[0].EnqueuedAt
 			require.EqualValues(t, int64(1), items[0].ScavengeCount, "ScavengeCount should be 1 after first scavenge/requeue")
 			ia.ScavengeCount = 1
+			ia.GenerationID = items[0].GenerationID
 			require.EqualValues(t, []*osqueue.QueueItem{&ia, &ib, &ic, &id}, items)
 		})
 
@@ -1289,7 +1290,7 @@ func TestQueuePartitionPeek(t *testing.T) {
 		err = rc.Do(ctx, rc.B().Hdel().Key(shard.Client().kg.PartitionItem()).Field(idA.String()).Build()).Error()
 		require.NoError(t, err)
 
-		items, err := shard.PeekGlobalPartitions(ctx, osqueue.PartitionPeekMax, time.Now().Add(time.Hour), true)
+		items, err := shard.PartitionPeek(ctx, true, time.Now().Add(time.Hour), osqueue.PartitionPeekMax)
 		require.NoError(t, err)
 		require.Len(t, items, 2)
 		require.EqualValues(t, []*osqueue.QueuePartition{
@@ -1644,7 +1645,7 @@ func TestQueueFunctionPause(t *testing.T) {
 
 	paused = true
 
-	peeked, err := shard.PeekGlobalPartitions(ctx, 100, now.Add(5*time.Minute), true)
+	peeked, err := shard.PartitionPeek(ctx, true, now.Add(5*time.Minute), 100)
 	require.NoError(t, err)
 	require.Len(t, peeked, 0)
 
@@ -1653,7 +1654,7 @@ func TestQueueFunctionPause(t *testing.T) {
 	err = q.UnpauseFunction(ctx, shard.Name(), uuid.Nil, uuid.Nil, idA)
 	require.NoError(t, err)
 
-	peeked, err = shard.PeekGlobalPartitions(ctx, 100, now.Add(5*time.Minute), true)
+	peeked, err = shard.PartitionPeek(ctx, true, now.Add(5*time.Minute), 100)
 	require.NoError(t, err)
 	require.Len(t, peeked, 1)
 	require.Equal(t, idA, *peeked[0].FunctionID)
@@ -1767,14 +1768,12 @@ func TestQueueSetFunctionMigrate(t *testing.T) {
 
 		shardMap := mapFromShards(yoloShard, defaultShard)
 
+		registry, err := osqueue.NewShardRegistry(shardMap, osqueue.WithShardSelector(alwaysSelectShard(defaultShard)), osqueue.WithPrimary(defaultShard))
+		require.NoError(t, err)
 		q, err := osqueue.New(
 			context.Background(),
 			"test-queue",
-			defaultShard,
-			shardMap,
-			func(ctx context.Context, accountId uuid.UUID, queueName *string) (osqueue.QueueShard, error) {
-				return defaultShard, nil
-			},
+			registry,
 		)
 		require.NoError(t, err)
 
@@ -2179,28 +2178,24 @@ func TestMigrate(t *testing.T) {
 
 			shards := mapFromShards(shard1, shard2)
 
+			registry1, err := osqueue.NewShardRegistry(shards, osqueue.WithShardSelector(alwaysSelectShard(shard1)), osqueue.WithPrimary(shard1))
+			require.NoError(t, err)
 			q1, err := osqueue.New(
 				context.Background(),
 				"q1",
-				shard1,
-				shards,
-				func(ctx context.Context, accountId uuid.UUID, queueName *string) (osqueue.QueueShard, error) {
-					return shard1, nil
-				},
+				registry1,
 				opts...,
 			)
 			require.NoError(t, err)
 
 			require.Equal(t, idempotencyTTL, q1.QueueOptions.IdempotencyTTL)
 
+			registry2, err := osqueue.NewShardRegistry(shards, osqueue.WithShardSelector(alwaysSelectShard(shard2)), osqueue.WithPrimary(shard2))
+			require.NoError(t, err)
 			q2, err := osqueue.New(
 				context.Background(),
 				"q2",
-				shard2,
-				shards,
-				func(ctx context.Context, accountId uuid.UUID, queueName *string) (osqueue.QueueShard, error) {
-					return shard2, nil
-				},
+				registry2,
 				opts...,
 			)
 			require.NoError(t, err)
