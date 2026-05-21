@@ -51,6 +51,7 @@ type ExtractedValues struct {
 	StepAttempt *int
 	StepMaxAttempts *int
 	StepCodeLocation *string
+	StepType *enums.StepType
 	StepInput *string
 	StepOutput *string
 	StepOutputRef *string
@@ -74,6 +75,8 @@ type ExtractedValues struct {
 	StepSignalName *string
 	StepGatewayResponseStatusCode *int
 	StepGatewayResponseOutputSizeBytes *int
+	RequestID *string
+	JobID *string
 	RequestURL *string
 	ResponseHeaders *headers.Compact
 	ResponseStatusCode *int

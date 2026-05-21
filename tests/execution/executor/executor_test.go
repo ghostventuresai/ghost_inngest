@@ -14,7 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/cqrs"
-	"github.com/inngest/inngest/pkg/cqrs/base_cqrs"
+	cqrsmanager "github.com/inngest/inngest/pkg/cqrs/manager"
 	dbsqlite "github.com/inngest/inngest/pkg/db/sqlite"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/event"
@@ -131,12 +131,13 @@ func TestScheduleRaceCondition(t *testing.T) {
 	_ = trace.UserTracer()
 	work := make(chan *hookData)
 
-	db, err := base_cqrs.New(ctx, base_cqrs.BaseCQRSOptions{Persist: false})
+	db, err := dbsqlite.Open(ctx, dbsqlite.Options{Persist: false, ForTest: true})
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
 
 	// Initialize the devserver
 	adapter := dbsqlite.New(db)
-	dbcqrs := base_cqrs.NewCQRS(adapter)
+	dbcqrs := cqrsmanager.New(adapter)
 	loader := dbcqrs.(state.FunctionLoader)
 
 	_, shardedRc, err := createInmemoryRedis(t)
@@ -162,9 +163,8 @@ func TestScheduleRaceCondition(t *testing.T) {
 	}
 	queueShard := redis_state.NewQueueShard(consts.DefaultQueueShardName, unshardedClient.Queue(), queueOpts...)
 
-	shardSelector := func(ctx context.Context, _ uuid.UUID, _ *string) (queue.QueueShard, error) {
-		return queueShard, nil
-	}
+	shardRegistry, err := queue.NewSingleShardRegistry(queueShard)
+	require.NoError(t, err)
 
 	pauseMgr := pauses.NewPauseStoreManager(unshardedClient)
 
@@ -179,13 +179,7 @@ func TestScheduleRaceCondition(t *testing.T) {
 	rq, err := queue.New(
 		context.Background(),
 		"test-queue",
-		queueShard,
-		map[string]queue.QueueShard{
-			queueShard.Name(): queueShard,
-		},
-		func(ctx context.Context, accountId uuid.UUID, queueName *string) (queue.QueueShard, error) {
-			return queueShard, nil
-		},
+		shardRegistry,
 		queueOpts...,
 	)
 	require.NoError(t, err)
@@ -197,8 +191,7 @@ func TestScheduleRaceCondition(t *testing.T) {
 		executor.WithLogger(logger.StdlibLogger(ctx)),
 		executor.WithFunctionLoader(loader),
 		executor.WithLifecycleListeners(newFakeLifecycle(work)),
-		executor.WithAssignedQueueShard(queueShard),
-		executor.WithShardSelector(shardSelector),
+		executor.WithShardRegistry(shardRegistry),
 		executor.WithTraceReader(dbcqrs),
 		executor.WithTracerProvider(tracing.NewSqlcTracerProvider(adapter.Q())),
 	)
@@ -305,12 +298,13 @@ func TestScheduleRaceConditionWithExistingIdempotencyKey(t *testing.T) {
 
 	work := make(chan *hookData)
 
-	db, err := base_cqrs.New(ctx, base_cqrs.BaseCQRSOptions{Persist: false})
+	db, err := dbsqlite.Open(ctx, dbsqlite.Options{Persist: false, ForTest: true})
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
 
 	// Initialize the devserver
 	adapter := dbsqlite.New(db)
-	dbcqrs := base_cqrs.NewCQRS(adapter)
+	dbcqrs := cqrsmanager.New(adapter)
 	loader := dbcqrs.(state.FunctionLoader)
 
 	stateRedis, shardedRc, err := createInmemoryRedis(t)
@@ -336,9 +330,8 @@ func TestScheduleRaceConditionWithExistingIdempotencyKey(t *testing.T) {
 	}
 	queueShard := redis_state.NewQueueShard(consts.DefaultQueueShardName, unshardedClient.Queue(), queueOpts...)
 
-	shardSelector := func(ctx context.Context, _ uuid.UUID, _ *string) (queue.QueueShard, error) {
-		return queueShard, nil
-	}
+	shardRegistry, err := queue.NewSingleShardRegistry(queueShard)
+	require.NoError(t, err)
 
 	pauseMgr := pauses.NewPauseStoreManager(unshardedClient)
 
@@ -353,13 +346,7 @@ func TestScheduleRaceConditionWithExistingIdempotencyKey(t *testing.T) {
 	rq, err := queue.New(
 		context.Background(),
 		"test-queue",
-		queueShard,
-		map[string]queue.QueueShard{
-			queueShard.Name(): queueShard,
-		},
-		func(ctx context.Context, accountId uuid.UUID, queueName *string) (queue.QueueShard, error) {
-			return queueShard, nil
-		},
+		shardRegistry,
 		queueOpts...,
 	)
 	require.NoError(t, err)
@@ -371,8 +358,7 @@ func TestScheduleRaceConditionWithExistingIdempotencyKey(t *testing.T) {
 		executor.WithLogger(logger.StdlibLogger(ctx)),
 		executor.WithFunctionLoader(loader),
 		executor.WithLifecycleListeners(newFakeLifecycle(work)),
-		executor.WithAssignedQueueShard(queueShard),
-		executor.WithShardSelector(shardSelector),
+		executor.WithShardRegistry(shardRegistry),
 		executor.WithTraceReader(dbcqrs),
 	)
 	require.NoError(t, err)
@@ -485,12 +471,13 @@ func TestFinalize(t *testing.T) {
 	_ = trace.UserTracer()
 	work := make(chan *hookData)
 
-	db, err := base_cqrs.New(ctx, base_cqrs.BaseCQRSOptions{Persist: false})
+	db, err := dbsqlite.Open(ctx, dbsqlite.Options{Persist: false, ForTest: true})
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
 
 	// Initialize the devserver
 	adapter := dbsqlite.New(db)
-	dbcqrs := base_cqrs.NewCQRS(adapter)
+	dbcqrs := cqrsmanager.New(adapter)
 	loader := dbcqrs.(state.FunctionLoader)
 
 	fnID, accountID, wsID, appID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
@@ -511,7 +498,7 @@ func TestFinalize(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = dbcqrs.InsertFunction(ctx, cqrs.InsertFunctionParams{
+	_, err = dbcqrs.UpsertFunction(ctx, cqrs.UpsertFunctionParams{
 		ID:     fnID,
 		AppID:  appID,
 		Name:   fn.Name,
@@ -543,9 +530,8 @@ func TestFinalize(t *testing.T) {
 	}
 
 	queueShard := redis_state.NewQueueShard(consts.DefaultQueueShardName, unshardedClient.Queue(), queueOpts...)
-	shardSelector := func(ctx context.Context, _ uuid.UUID, _ *string) (queue.QueueShard, error) {
-		return queueShard, nil
-	}
+	shardRegistry, err := queue.NewSingleShardRegistry(queueShard)
+	require.NoError(t, err)
 
 	pauseMgr := pauses.NewPauseStoreManager(unshardedClient)
 
@@ -560,13 +546,7 @@ func TestFinalize(t *testing.T) {
 	rq, err := queue.New(
 		context.Background(),
 		"test-queue",
-		queueShard,
-		map[string]queue.QueueShard{
-			queueShard.Name(): queueShard,
-		},
-		func(ctx context.Context, accountId uuid.UUID, queueName *string) (queue.QueueShard, error) {
-			return queueShard, nil
-		},
+		shardRegistry,
 		queueOpts...,
 	)
 	require.NoError(t, err)
@@ -580,8 +560,7 @@ func TestFinalize(t *testing.T) {
 		executor.WithLogger(logger.StdlibLogger(ctx)),
 		executor.WithFunctionLoader(loader),
 		executor.WithLifecycleListeners(newFakeLifecycle(work)),
-		executor.WithAssignedQueueShard(queueShard),
-		executor.WithShardSelector(shardSelector),
+		executor.WithShardRegistry(shardRegistry),
 		executor.WithTraceReader(dbcqrs),
 	)
 	require.NoError(t, err)
@@ -744,11 +723,12 @@ func TestInvokeRetrySucceedsIfPauseAlreadyCreated(t *testing.T) {
 	ctx := context.Background()
 
 	// Set up database and function loader
-	db, err := base_cqrs.New(ctx, base_cqrs.BaseCQRSOptions{Persist: false})
+	db, err := dbsqlite.Open(ctx, dbsqlite.Options{Persist: false, ForTest: true})
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
 
 	adapter := dbsqlite.New(db)
-	dbcqrs := base_cqrs.NewCQRS(adapter)
+	dbcqrs := cqrsmanager.New(adapter)
 	loader := dbcqrs.(state.FunctionLoader)
 
 	fnID, wsID, appID, aID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
@@ -788,7 +768,7 @@ func TestInvokeRetrySucceedsIfPauseAlreadyCreated(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = dbcqrs.InsertFunction(ctx, cqrs.InsertFunctionParams{
+	_, err = dbcqrs.UpsertFunction(ctx, cqrs.UpsertFunctionParams{
 		ID:     fnID,
 		AppID:  appID,
 		Name:   fn.Name,
@@ -797,7 +777,7 @@ func TestInvokeRetrySucceedsIfPauseAlreadyCreated(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = dbcqrs.InsertFunction(ctx, cqrs.InsertFunctionParams{
+	_, err = dbcqrs.UpsertFunction(ctx, cqrs.UpsertFunctionParams{
 		ID:     targetFnID,
 		AppID:  appID,
 		Name:   targetFn.Name,
@@ -830,9 +810,8 @@ func TestInvokeRetrySucceedsIfPauseAlreadyCreated(t *testing.T) {
 	}
 	queueShard := redis_state.NewQueueShard(consts.DefaultQueueShardName, unshardedClient.Queue(), queueOpts...)
 
-	shardSelector := func(ctx context.Context, _ uuid.UUID, _ *string) (queue.QueueShard, error) {
-		return queueShard, nil
-	}
+	shardRegistry, err := queue.NewSingleShardRegistry(queueShard)
+	require.NoError(t, err)
 
 	pauseMgr := pauses.NewPauseStoreManager(unshardedClient)
 
@@ -847,13 +826,7 @@ func TestInvokeRetrySucceedsIfPauseAlreadyCreated(t *testing.T) {
 	rq, err := queue.New(
 		context.Background(),
 		"test-queue",
-		queueShard,
-		map[string]queue.QueueShard{
-			queueShard.Name(): queueShard,
-		},
-		func(ctx context.Context, accountId uuid.UUID, queueName *string) (queue.QueueShard, error) {
-			return queueShard, nil
-		},
+		shardRegistry,
 		queueOpts...,
 	)
 	require.NoError(t, err)
@@ -883,8 +856,7 @@ func TestInvokeRetrySucceedsIfPauseAlreadyCreated(t *testing.T) {
 		executor.WithQueue(rq),
 		executor.WithLogger(logger.StdlibLogger(ctx)),
 		executor.WithFunctionLoader(loader),
-		executor.WithAssignedQueueShard(queueShard),
-		executor.WithShardSelector(shardSelector),
+		executor.WithShardRegistry(shardRegistry),
 		executor.WithTracerProvider(tracing.NewOtelTracerProvider(nil, time.Millisecond)),
 		executor.WithInvokeEventHandler(func(ctx context.Context, evt event.TrackedEvent) error {
 			if evt.GetEvent().Name == "inngest/function.invoked" {
@@ -956,11 +928,12 @@ func TestInvokeRetrySucceedsIfPauseAlreadyCreated(t *testing.T) {
 func TestExecutorReturnsResponseWhenNonRetriableError(t *testing.T) {
 	ctx := context.Background()
 
-	db, err := base_cqrs.New(ctx, base_cqrs.BaseCQRSOptions{Persist: false})
+	db, err := dbsqlite.Open(ctx, dbsqlite.Options{Persist: false, ForTest: true})
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
 
 	adapter := dbsqlite.New(db)
-	dbcqrs := base_cqrs.NewCQRS(adapter)
+	dbcqrs := cqrsmanager.New(adapter)
 	loader := dbcqrs.(state.FunctionLoader)
 
 	fnID, wsID, appID, aID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
@@ -988,7 +961,7 @@ func TestExecutorReturnsResponseWhenNonRetriableError(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = dbcqrs.InsertFunction(ctx, cqrs.InsertFunctionParams{
+	_, err = dbcqrs.UpsertFunction(ctx, cqrs.UpsertFunctionParams{
 		ID:     fnID,
 		AppID:  appID,
 		Name:   fn.Name,
@@ -1020,9 +993,8 @@ func TestExecutorReturnsResponseWhenNonRetriableError(t *testing.T) {
 	}
 	queueShard := redis_state.NewQueueShard(consts.DefaultQueueShardName, unshardedClient.Queue(), queueOpts...)
 
-	shardSelector := func(ctx context.Context, _ uuid.UUID, _ *string) (queue.QueueShard, error) {
-		return queueShard, nil
-	}
+	shardRegistry, err := queue.NewSingleShardRegistry(queueShard)
+	require.NoError(t, err)
 
 	pauseMgr := pauses.NewPauseStoreManager(unshardedClient)
 
@@ -1037,13 +1009,7 @@ func TestExecutorReturnsResponseWhenNonRetriableError(t *testing.T) {
 	rq, err := queue.New(
 		context.Background(),
 		"test-queue",
-		queueShard,
-		map[string]queue.QueueShard{
-			queueShard.Name(): queueShard,
-		},
-		func(ctx context.Context, accountId uuid.UUID, queueName *string) (queue.QueueShard, error) {
-			return queueShard, nil
-		},
+		shardRegistry,
 		queueOpts...,
 	)
 	require.NoError(t, err)
@@ -1067,8 +1033,7 @@ func TestExecutorReturnsResponseWhenNonRetriableError(t *testing.T) {
 		executor.WithQueue(rq),
 		executor.WithLogger(logger.StdlibLogger(ctx)),
 		executor.WithFunctionLoader(loader),
-		executor.WithAssignedQueueShard(queueShard),
-		executor.WithShardSelector(shardSelector),
+		executor.WithShardRegistry(shardRegistry),
 		executor.WithTracerProvider(tracing.NewOtelTracerProvider(nil, time.Millisecond)),
 		executor.WithDriverV1(nonRetriableDriver),
 	)
@@ -1148,10 +1113,11 @@ func TestExecutorReturnsResponseWhenNonRetriableError(t *testing.T) {
 func TestCapacityErrorRetriesWhenAttemptsExhausted(t *testing.T) {
 	ctx := context.Background()
 
-	db, err := base_cqrs.New(ctx, base_cqrs.BaseCQRSOptions{Persist: false})
+	db, err := dbsqlite.Open(ctx, dbsqlite.Options{Persist: false, ForTest: true})
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
 
-	dbcqrs := base_cqrs.NewCQRS(dbsqlite.New(db))
+	dbcqrs := cqrsmanager.New(dbsqlite.New(db))
 	loader := dbcqrs.(state.FunctionLoader)
 
 	fnID, wsID, appID, aID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
@@ -1181,7 +1147,7 @@ func TestCapacityErrorRetriesWhenAttemptsExhausted(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = dbcqrs.InsertFunction(ctx, cqrs.InsertFunctionParams{
+	_, err = dbcqrs.UpsertFunction(ctx, cqrs.UpsertFunctionParams{
 		ID:     fnID,
 		AppID:  appID,
 		Name:   fn.Name,
@@ -1213,9 +1179,8 @@ func TestCapacityErrorRetriesWhenAttemptsExhausted(t *testing.T) {
 	}
 	queueShard := redis_state.NewQueueShard(consts.DefaultQueueShardName, unshardedClient.Queue(), queueOpts...)
 
-	shardSelector := func(ctx context.Context, _ uuid.UUID, _ *string) (queue.QueueShard, error) {
-		return queueShard, nil
-	}
+	shardRegistry, err := queue.NewSingleShardRegistry(queueShard)
+	require.NoError(t, err)
 
 	pauseMgr := pauses.NewPauseStoreManager(unshardedClient)
 
@@ -1230,13 +1195,7 @@ func TestCapacityErrorRetriesWhenAttemptsExhausted(t *testing.T) {
 	rq, err := queue.New(
 		context.Background(),
 		"test-queue",
-		queueShard,
-		map[string]queue.QueueShard{
-			queueShard.Name(): queueShard,
-		},
-		func(ctx context.Context, accountId uuid.UUID, queueName *string) (queue.QueueShard, error) {
-			return queueShard, nil
-		},
+		shardRegistry,
 		queueOpts...,
 	)
 	require.NoError(t, err)
@@ -1257,8 +1216,7 @@ func TestCapacityErrorRetriesWhenAttemptsExhausted(t *testing.T) {
 		executor.WithQueue(rq),
 		executor.WithLogger(logger.StdlibLogger(ctx)),
 		executor.WithFunctionLoader(loader),
-		executor.WithAssignedQueueShard(queueShard),
-		executor.WithShardSelector(shardSelector),
+		executor.WithShardRegistry(shardRegistry),
 		executor.WithTracerProvider(tracing.NewOtelTracerProvider(nil, time.Millisecond)),
 		executor.WithDriverV1(capacityDriver),
 	)
@@ -1333,11 +1291,12 @@ func TestCapacityErrorRetriesWhenAttemptsExhausted(t *testing.T) {
 func TestExecutorScheduleRateLimit(t *testing.T) {
 	ctx := context.Background()
 
-	db, err := base_cqrs.New(ctx, base_cqrs.BaseCQRSOptions{Persist: false})
+	db, err := dbsqlite.Open(ctx, dbsqlite.Options{Persist: false, ForTest: true})
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
 
 	adapter := dbsqlite.New(db)
-	dbcqrs := base_cqrs.NewCQRS(adapter)
+	dbcqrs := cqrsmanager.New(adapter)
 	loader := dbcqrs.(state.FunctionLoader)
 
 	fnID, wsID, appID, aID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
@@ -1373,7 +1332,7 @@ func TestExecutorScheduleRateLimit(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = dbcqrs.InsertFunction(ctx, cqrs.InsertFunctionParams{
+	_, err = dbcqrs.UpsertFunction(ctx, cqrs.UpsertFunctionParams{
 		ID:     fnID,
 		AppID:  appID,
 		Name:   fn.Name,
@@ -1405,9 +1364,8 @@ func TestExecutorScheduleRateLimit(t *testing.T) {
 	}
 	queueShard := redis_state.NewQueueShard(consts.DefaultQueueShardName, unshardedClient.Queue(), queueOpts...)
 
-	shardSelector := func(ctx context.Context, _ uuid.UUID, _ *string) (queue.QueueShard, error) {
-		return queueShard, nil
-	}
+	shardRegistry, err := queue.NewSingleShardRegistry(queueShard)
+	require.NoError(t, err)
 
 	pauseMgr := pauses.NewPauseStoreManager(unshardedClient)
 
@@ -1422,13 +1380,7 @@ func TestExecutorScheduleRateLimit(t *testing.T) {
 	rq, err := queue.New(
 		context.Background(),
 		"test-queue",
-		queueShard,
-		map[string]queue.QueueShard{
-			queueShard.Name(): queueShard,
-		},
-		func(ctx context.Context, accountId uuid.UUID, queueName *string) (queue.QueueShard, error) {
-			return queueShard, nil
-		},
+		shardRegistry,
 		queueOpts...,
 	)
 	require.NoError(t, err)
@@ -1441,8 +1393,7 @@ func TestExecutorScheduleRateLimit(t *testing.T) {
 		executor.WithQueue(rq),
 		executor.WithLogger(logger.StdlibLogger(ctx)),
 		executor.WithFunctionLoader(loader),
-		executor.WithAssignedQueueShard(queueShard),
-		executor.WithShardSelector(shardSelector),
+		executor.WithShardRegistry(shardRegistry),
 		executor.WithTracerProvider(tracing.NewOtelTracerProvider(nil, time.Millisecond)),
 		executor.WithRateLimiter(rl),
 	)
@@ -1542,11 +1493,12 @@ func (fll *fakeLimitLifecycle) OnFunctionBacklogSizeLimitReached(context.Context
 func TestExecutorScheduleBacklogSizeLimit(t *testing.T) {
 	ctx := context.Background()
 
-	db, err := base_cqrs.New(ctx, base_cqrs.BaseCQRSOptions{Persist: false})
+	db, err := dbsqlite.Open(ctx, dbsqlite.Options{Persist: false, ForTest: true})
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
 
 	adapter := dbsqlite.New(db)
-	dbcqrs := base_cqrs.NewCQRS(adapter)
+	dbcqrs := cqrsmanager.New(adapter)
 	loader := dbcqrs.(state.FunctionLoader)
 
 	fnID, wsID, appID, aID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
@@ -1574,7 +1526,7 @@ func TestExecutorScheduleBacklogSizeLimit(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = dbcqrs.InsertFunction(ctx, cqrs.InsertFunctionParams{
+	_, err = dbcqrs.UpsertFunction(ctx, cqrs.UpsertFunctionParams{
 		ID:     fnID,
 		AppID:  appID,
 		Name:   fn.Name,
@@ -1606,9 +1558,8 @@ func TestExecutorScheduleBacklogSizeLimit(t *testing.T) {
 	}
 	queueShard := redis_state.NewQueueShard(consts.DefaultQueueShardName, unshardedClient.Queue(), queueOpts...)
 
-	shardSelector := func(ctx context.Context, _ uuid.UUID, _ *string) (queue.QueueShard, error) {
-		return queueShard, nil
-	}
+	shardRegistry, err := queue.NewSingleShardRegistry(queueShard)
+	require.NoError(t, err)
 
 	pauseMgr := pauses.NewPauseStoreManager(unshardedClient)
 
@@ -1623,13 +1574,7 @@ func TestExecutorScheduleBacklogSizeLimit(t *testing.T) {
 	rq, err := queue.New(
 		context.Background(),
 		"test-queue",
-		queueShard,
-		map[string]queue.QueueShard{
-			queueShard.Name(): queueShard,
-		},
-		func(ctx context.Context, accountId uuid.UUID, queueName *string) (queue.QueueShard, error) {
-			return queueShard, nil
-		},
+		shardRegistry,
 		queueOpts...,
 	)
 	require.NoError(t, err)
@@ -1642,8 +1587,7 @@ func TestExecutorScheduleBacklogSizeLimit(t *testing.T) {
 		executor.WithQueue(rq),
 		executor.WithLogger(logger.StdlibLogger(ctx)),
 		executor.WithFunctionLoader(loader),
-		executor.WithAssignedQueueShard(queueShard),
-		executor.WithShardSelector(shardSelector),
+		executor.WithShardRegistry(shardRegistry),
 		executor.WithTracerProvider(tracing.NewOtelTracerProvider(nil, time.Millisecond)),
 
 		executor.WithLifecycleListeners(fll),
@@ -1739,11 +1683,12 @@ func TestScheduleSkipsCancelOnPauseWhenExpressionFalse(t *testing.T) {
 	_ = trace.UserTracer()
 	work := make(chan *hookData, 1)
 
-	db, err := base_cqrs.New(ctx, base_cqrs.BaseCQRSOptions{Persist: false})
+	db, err := dbsqlite.Open(ctx, dbsqlite.Options{Persist: false, ForTest: true})
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
 
 	adapter := dbsqlite.New(db)
-	dbcqrs := base_cqrs.NewCQRS(adapter)
+	dbcqrs := cqrsmanager.New(adapter)
 	loader := dbcqrs.(state.FunctionLoader)
 
 	_, shardedRc, err := createInmemoryRedis(t)
@@ -1769,9 +1714,8 @@ func TestScheduleSkipsCancelOnPauseWhenExpressionFalse(t *testing.T) {
 	}
 	queueShard := redis_state.NewQueueShard(consts.DefaultQueueShardName, unshardedClient.Queue(), queueOpts...)
 
-	shardSelector := func(ctx context.Context, _ uuid.UUID, _ *string) (queue.QueueShard, error) {
-		return queueShard, nil
-	}
+	shardRegistry, err := queue.NewSingleShardRegistry(queueShard)
+	require.NoError(t, err)
 
 	pauseMgr := pauses.NewPauseStoreManager(unshardedClient)
 
@@ -1786,13 +1730,7 @@ func TestScheduleSkipsCancelOnPauseWhenExpressionFalse(t *testing.T) {
 	rq, err := queue.New(
 		context.Background(),
 		"test-queue",
-		queueShard,
-		map[string]queue.QueueShard{
-			queueShard.Name(): queueShard,
-		},
-		func(ctx context.Context, accountId uuid.UUID, queueName *string) (queue.QueueShard, error) {
-			return queueShard, nil
-		},
+		shardRegistry,
 		queueOpts...,
 	)
 	require.NoError(t, err)
@@ -1804,8 +1742,7 @@ func TestScheduleSkipsCancelOnPauseWhenExpressionFalse(t *testing.T) {
 		executor.WithLogger(logger.StdlibLogger(ctx)),
 		executor.WithFunctionLoader(loader),
 		executor.WithLifecycleListeners(newFakeLifecycle(work)),
-		executor.WithAssignedQueueShard(queueShard),
-		executor.WithShardSelector(shardSelector),
+		executor.WithShardRegistry(shardRegistry),
 		executor.WithTraceReader(dbcqrs),
 		executor.WithTracerProvider(tracing.NewSqlcTracerProvider(adapter.Q())),
 	)
@@ -1864,11 +1801,12 @@ func TestScheduleCreatesCancelOnPauseWhenExpressionTrue(t *testing.T) {
 	_ = trace.UserTracer()
 	work := make(chan *hookData, 1)
 
-	db, err := base_cqrs.New(ctx, base_cqrs.BaseCQRSOptions{Persist: false})
+	db, err := dbsqlite.Open(ctx, dbsqlite.Options{Persist: false, ForTest: true})
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
 
 	adapter := dbsqlite.New(db)
-	dbcqrs := base_cqrs.NewCQRS(adapter)
+	dbcqrs := cqrsmanager.New(adapter)
 	loader := dbcqrs.(state.FunctionLoader)
 
 	_, shardedRc, err := createInmemoryRedis(t)
@@ -1894,9 +1832,8 @@ func TestScheduleCreatesCancelOnPauseWhenExpressionTrue(t *testing.T) {
 	}
 	queueShard := redis_state.NewQueueShard(consts.DefaultQueueShardName, unshardedClient.Queue(), queueOpts...)
 
-	shardSelector := func(ctx context.Context, _ uuid.UUID, _ *string) (queue.QueueShard, error) {
-		return queueShard, nil
-	}
+	shardRegistry, err := queue.NewSingleShardRegistry(queueShard)
+	require.NoError(t, err)
 
 	pauseMgr := pauses.NewPauseStoreManager(unshardedClient)
 
@@ -1911,13 +1848,7 @@ func TestScheduleCreatesCancelOnPauseWhenExpressionTrue(t *testing.T) {
 	rq, err := queue.New(
 		context.Background(),
 		"test-queue",
-		queueShard,
-		map[string]queue.QueueShard{
-			queueShard.Name(): queueShard,
-		},
-		func(ctx context.Context, accountId uuid.UUID, queueName *string) (queue.QueueShard, error) {
-			return queueShard, nil
-		},
+		shardRegistry,
 		queueOpts...,
 	)
 	require.NoError(t, err)
@@ -1929,8 +1860,7 @@ func TestScheduleCreatesCancelOnPauseWhenExpressionTrue(t *testing.T) {
 		executor.WithLogger(logger.StdlibLogger(ctx)),
 		executor.WithFunctionLoader(loader),
 		executor.WithLifecycleListeners(newFakeLifecycle(work)),
-		executor.WithAssignedQueueShard(queueShard),
-		executor.WithShardSelector(shardSelector),
+		executor.WithShardRegistry(shardRegistry),
 		executor.WithTraceReader(dbcqrs),
 		executor.WithTracerProvider(tracing.NewSqlcTracerProvider(adapter.Q())),
 	)

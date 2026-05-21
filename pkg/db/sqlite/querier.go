@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 
 	"github.com/google/uuid"
-	sqlc "github.com/inngest/inngest/pkg/cqrs/base_cqrs/sqlc/sqlite"
+	sqlc "github.com/inngest/inngest/pkg/db/sqlite/sqlc"
 	"github.com/inngest/inngest/pkg/db"
 	"github.com/oklog/ulid/v2"
 )
@@ -101,6 +101,27 @@ func (sq *sqliteQuerier) UpsertApp(ctx context.Context, arg db.UpsertAppParams) 
 	return appFromSQLite(r), nil
 }
 
+func (sq *sqliteQuerier) UpsertAppByName(ctx context.Context, arg db.UpsertAppParams) (*db.App, error) {
+	r, err := sq.q.UpsertAppByName(ctx, sqlc.UpsertAppByNameParams{
+		ID:          arg.ID,
+		Name:        arg.Name,
+		SdkLanguage: arg.SdkLanguage,
+		SdkVersion:  arg.SdkVersion,
+		Framework:   arg.Framework,
+		Metadata:    arg.Metadata,
+		Status:      arg.Status,
+		Error:       arg.Error,
+		Checksum:    arg.Checksum,
+		Url:         arg.Url,
+		Method:      arg.Method,
+		AppVersion:  arg.AppVersion,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return appFromSQLite(r), nil
+}
+
 func (sq *sqliteQuerier) UpdateAppError(ctx context.Context, arg db.UpdateAppErrorParams) (*db.App, error) {
 	r, err := sq.q.UpdateAppError(ctx, sqlc.UpdateAppErrorParams{Error: arg.Error, ID: arg.ID})
 	if err != nil {
@@ -159,6 +180,17 @@ func (sq *sqliteQuerier) GetFunctionBySlug(ctx context.Context, slug string) (*d
 	return functionFromSQLite(r), nil
 }
 
+func (sq *sqliteQuerier) GetFunctionByAppNameAndSlug(ctx context.Context, appName string, slug string) (*db.Function, error) {
+	r, err := sq.q.GetFunctionByAppNameAndSlug(ctx, sqlc.GetFunctionByAppNameAndSlugParams{
+		Name: appName,
+		Slug: slug,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return functionFromSQLite(r), nil
+}
+
 func (sq *sqliteQuerier) GetFunctions(ctx context.Context) ([]*db.Function, error) {
 	rows, err := sq.q.GetFunctions(ctx)
 	if err != nil {
@@ -167,8 +199,8 @@ func (sq *sqliteQuerier) GetFunctions(ctx context.Context) ([]*db.Function, erro
 	return convertSlice(rows, functionFromSQLite), nil
 }
 
-func (sq *sqliteQuerier) InsertFunction(ctx context.Context, arg db.InsertFunctionParams) (*db.Function, error) {
-	r, err := sq.q.InsertFunction(ctx, sqlc.InsertFunctionParams{
+func (sq *sqliteQuerier) UpsertFunction(ctx context.Context, arg db.UpsertFunctionParams) (*db.Function, error) {
+	r, err := sq.q.UpsertFunction(ctx, sqlc.UpsertFunctionParams{
 		ID: arg.ID, AppID: arg.AppID, Name: arg.Name,
 		Slug: arg.Slug, Config: arg.Config, CreatedAt: arg.CreatedAt,
 	})

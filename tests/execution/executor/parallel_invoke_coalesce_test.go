@@ -11,7 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/cqrs"
-	"github.com/inngest/inngest/pkg/cqrs/base_cqrs"
+	cqrsmanager "github.com/inngest/inngest/pkg/cqrs/manager"
 	dbsqlite "github.com/inngest/inngest/pkg/db/sqlite"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/event"
@@ -83,11 +83,12 @@ func (c *countingTracerProvider) count(name string) int {
 func TestParallelPauseBackedOpsCoalesceDiscovery(t *testing.T) {
 	ctx := context.Background()
 
-	db, err := base_cqrs.New(ctx, base_cqrs.BaseCQRSOptions{Persist: false})
+	db, err := dbsqlite.Open(ctx, dbsqlite.Options{Persist: false, ForTest: true})
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
 
 	adapter := dbsqlite.New(db)
-	dbcqrs := base_cqrs.NewCQRS(adapter)
+	dbcqrs := cqrsmanager.New(adapter)
 	loader := dbcqrs.(state.FunctionLoader)
 
 	fnID, wsID, appID, aID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
@@ -117,11 +118,11 @@ func TestParallelPauseBackedOpsCoalesceDiscovery(t *testing.T) {
 
 	_, err = dbcqrs.UpsertApp(ctx, cqrs.UpsertAppParams{ID: appID, Name: "test-app"})
 	require.NoError(t, err)
-	_, err = dbcqrs.InsertFunction(ctx, cqrs.InsertFunctionParams{
+	_, err = dbcqrs.UpsertFunction(ctx, cqrs.UpsertFunctionParams{
 		ID: fnID, AppID: appID, Name: fn.Name, Slug: fn.Slug, Config: string(cfg),
 	})
 	require.NoError(t, err)
-	_, err = dbcqrs.InsertFunction(ctx, cqrs.InsertFunctionParams{
+	_, err = dbcqrs.UpsertFunction(ctx, cqrs.UpsertFunctionParams{
 		ID: targetFnID, AppID: appID, Name: targetFn.Name, Slug: targetFn.Slug, Config: string(targetCfg),
 	})
 	require.NoError(t, err)
@@ -146,10 +147,8 @@ func TestParallelPauseBackedOpsCoalesceDiscovery(t *testing.T) {
 
 	queueOpts := []queue.QueueOpt{queue.WithIdempotencyTTL(time.Hour)}
 	queueShard := redis_state.NewQueueShard(consts.DefaultQueueShardName, unshardedClient.Queue(), queueOpts...)
-
-	shardSelector := func(ctx context.Context, _ uuid.UUID, _ *string) (queue.QueueShard, error) {
-		return queueShard, nil
-	}
+	shardRegistry, err := queue.NewSingleShardRegistry(queueShard)
+	require.NoError(t, err)
 
 	pauseMgr := pauses.NewPauseStoreManager(unshardedClient)
 
@@ -164,11 +163,7 @@ func TestParallelPauseBackedOpsCoalesceDiscovery(t *testing.T) {
 	rq, err := queue.New(
 		context.Background(),
 		"test-queue",
-		queueShard,
-		map[string]queue.QueueShard{queueShard.Name(): queueShard},
-		func(ctx context.Context, accountId uuid.UUID, queueName *string) (queue.QueueShard, error) {
-			return queueShard, nil
-		},
+		shardRegistry,
 		queueOpts...,
 	)
 	require.NoError(t, err)
@@ -206,8 +201,7 @@ func TestParallelPauseBackedOpsCoalesceDiscovery(t *testing.T) {
 		executor.WithQueue(rq),
 		executor.WithLogger(logger.StdlibLogger(ctx)),
 		executor.WithFunctionLoader(loader),
-		executor.WithAssignedQueueShard(queueShard),
-		executor.WithShardSelector(shardSelector),
+		executor.WithShardRegistry(shardRegistry),
 		executor.WithTracerProvider(tp),
 		executor.WithInvokeEventHandler(func(ctx context.Context, evt event.TrackedEvent) error { return nil }),
 		executor.WithDriverV1(mockDriver),

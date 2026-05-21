@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"errors"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/api/apiv1/apiv1auth"
@@ -22,6 +23,7 @@ import (
 	"github.com/inngest/inngest/pkg/execution/executor"
 	"github.com/inngest/inngest/pkg/execution/realtime"
 	"github.com/inngest/inngest/pkg/execution/realtime/streamingtypes"
+
 	"github.com/inngest/inngest/pkg/execution/state"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/publicerr"
@@ -325,7 +327,16 @@ func (a checkpointAPI) CheckpointSteps(w http.ResponseWriter, r *http.Request) {
 		Steps:     input.Steps,
 	})
 	if err != nil {
-		logger.StdlibLogger(ctx).Error("error checkpointing sync steps", "error", err)
+		if errors.Is(err, state.ErrStepOutputTooLarge) || errors.Is(err, state.ErrStateOverflowed) {
+			logger.StdlibLogger(ctx).Error("sync checkpoint skipped: step output too large",
+				"run_id", input.RunID,
+				"fn_id", input.FnID,
+				"step_count", len(input.Steps),
+				"error", err,
+			)
+		} else {
+			logger.StdlibLogger(ctx).Error("error checkpointing sync steps", "error", err)
+		}
 	}
 }
 
@@ -365,13 +376,24 @@ func (a checkpointAPI) CheckpointAsyncSteps(w http.ResponseWriter, r *http.Reque
 		EnvID:        auth.WorkspaceID(),
 	})
 	if err != nil {
-		logger.StdlibLogger(ctx).Error("error checkpointing async steps", "error", err)
+		status := http.StatusBadRequest
+		if errors.Is(err, state.ErrStepOutputTooLarge) || errors.Is(err, state.ErrStateOverflowed) {
+			logger.StdlibLogger(ctx).Error("async checkpoint rejected",
+				"run_id", input.RunID,
+				"fn_id", input.FnID,
+				"step_count", len(input.Steps),
+				"error", err,
+			)
+			status = http.StatusRequestEntityTooLarge
+		} else {
+			logger.StdlibLogger(ctx).Error("error checkpointing async steps", "error", err)
+		}
 		_ = publicerr.WriteHTTP(w, publicerr.Error{
-			Message: "Failed to checkpoint steps",
+			Message: err.Error(),
 			Data: map[string]any{
 				"run_id": input.RunID,
 			},
-			Status: 400,
+			Status: status,
 		})
 	}
 }
@@ -420,7 +442,7 @@ func (a checkpointAPI) Output(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set(k, v)
 			}
 			w.WriteHeader(res.Data.StatusCode)
-			_, _ = w.Write(res.Data.Body)
+			_, _ = w.Write([]byte(res.Data.Body))
 			return
 		}
 
@@ -476,30 +498,7 @@ func (a checkpointAPI) upsertSyncData(ctx context.Context, auth apiv1auth.V1Auth
 		return
 	}
 
-	// We may have already added this function, so check if it exists prior to inserting and updating.
-	// XXX: It would be good to add an upsert method to the function CQRS layer.
-	fn, err := a.FunctionReader.GetFunctionByInternalUUID(ctx, fnID)
-	if err == nil && fn != nil {
-		if string(fn.Config) == config {
-			return // no need to update
-		}
-		_, err = a.FunctionCreator.UpdateFunctionConfig(ctx, cqrs.UpdateFunctionConfigParams{
-			Config:    config,
-			ID:        fnID,
-			AccountID: auth.AccountID(),
-			EnvID:     auth.WorkspaceID(),
-			AppID:     app.ID,
-		})
-		if err != nil {
-			logger.StdlibLogger(ctx).Error("failed to update fn config",
-				"error", err,
-				"app_id", input.AppID(auth.WorkspaceID()),
-			)
-		}
-		return
-	}
-
-	_, err = a.FunctionCreator.InsertFunction(ctx, cqrs.InsertFunctionParams{
+	_, err = a.FunctionCreator.UpsertFunction(ctx, cqrs.UpsertFunctionParams{
 		ID:        fnID,
 		AccountID: auth.AccountID(),
 		EnvID:     auth.WorkspaceID(),
@@ -510,7 +509,7 @@ func (a checkpointAPI) upsertSyncData(ctx context.Context, auth apiv1auth.V1Auth
 		CreatedAt: time.UnixMilli(input.Event.Timestamp),
 	})
 	if err != nil {
-		logger.StdlibLogger(ctx).Error("failed to insert function",
+		logger.StdlibLogger(ctx).Error("failed to upsert function",
 			"error", err,
 			"function_id", input.FnID(input.AppID(auth.WorkspaceID())),
 			"app_id", app.ID,
