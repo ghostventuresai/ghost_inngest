@@ -22,7 +22,7 @@ export const MenuItem = ({
   icon: ReactNode;
   collapsed: boolean;
   href?: string;
-  to?: LinkComponentProps['to'];
+  to?: LinkComponentProps['to'] | string;
   prefetch?: false | 'intent' | 'viewport' | 'render';
   comingSoon?: boolean;
   beta?: boolean;
