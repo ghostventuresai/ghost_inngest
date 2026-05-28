@@ -140,7 +140,7 @@ func (m *mockShardForIterator) Instrument(ctx context.Context) error {
 	return nil
 }
 
-func (m *mockShardForIterator) ItemsByPartition(ctx context.Context, partitionID string, from time.Time, until time.Time, opts ...QueueIterOpt) (iter.Seq[*QueueItem], error) {
+func (m *mockShardForIterator) ItemsByPartition(ctx context.Context, scope Scope, partitionID string, from time.Time, until time.Time, opts ...QueueIterOpt) (iter.Seq[*QueueItem], error) {
 	return nil, nil
 }
 
@@ -148,11 +148,11 @@ func (m *mockShardForIterator) ItemsByBacklog(ctx context.Context, backlogID str
 	return nil, nil
 }
 
-func (m *mockShardForIterator) SetFunctionMigrate(ctx context.Context, fnID uuid.UUID, migrateLockUntil *time.Time) error {
+func (m *mockShardForIterator) SetFunctionMigrate(ctx context.Context, scope Scope, migrateLockUntil *time.Time) error {
 	return nil
 }
 
-func (m *mockShardForIterator) ResetAttemptsByJobID(ctx context.Context, jobID string) error {
+func (m *mockShardForIterator) ResetAttemptsByJobID(ctx context.Context, scope Scope, jobID string) error {
 	return nil
 }
 
@@ -164,7 +164,7 @@ func (m *mockShardForIterator) SetPeekEWMA(ctx context.Context, fnID *uuid.UUID,
 	return nil
 }
 
-func (m *mockShardForIterator) PartitionSize(ctx context.Context, partitionID string, until time.Time) (int64, error) {
+func (m *mockShardForIterator) PartitionSize(ctx context.Context, scope Scope, partitionID string, until time.Time) (int64, error) {
 	return 0, nil
 }
 
@@ -176,47 +176,47 @@ func (m *mockShardForIterator) ShardLease(ctx context.Context, key string, durat
 	return nil, nil
 }
 
-func (m *mockShardForIterator) SingletonGetRunID(ctx context.Context, key string) (*ulid.ULID, error) {
+func (m *mockShardForIterator) SingletonGetRunID(ctx context.Context, scope Scope, key string) (*ulid.ULID, error) {
 	return nil, nil
 }
 
-func (m *mockShardForIterator) SingletonReleaseRunID(ctx context.Context, key string) (*ulid.ULID, error) {
+func (m *mockShardForIterator) SingletonReleaseRunID(ctx context.Context, scope Scope, key string) (*ulid.ULID, error) {
 	return nil, nil
 }
 
-func (m *mockShardForIterator) DebounceCreate(ctx context.Context, fnID uuid.UUID, key string, debounceID ulid.ULID, item []byte, ttl time.Duration) (*ulid.ULID, error) {
+func (m *mockShardForIterator) DebounceCreate(ctx context.Context, scope Scope, key string, debounceID ulid.ULID, item []byte, ttl time.Duration) (*ulid.ULID, error) {
 	return nil, nil
 }
 
-func (m *mockShardForIterator) DebounceUpdate(ctx context.Context, fnID uuid.UUID, key string, debounceID ulid.ULID, item []byte, ttl time.Duration, jobID string, now time.Time, eventTimestamp int64) (int64, DebounceUpdateStatus, error) {
+func (m *mockShardForIterator) DebounceUpdate(ctx context.Context, scope Scope, key string, debounceID ulid.ULID, item []byte, ttl time.Duration, jobID string, now time.Time, eventTimestamp int64) (int64, DebounceUpdateStatus, error) {
 	return 0, DebounceUpdateOK, nil
 }
 
-func (m *mockShardForIterator) DebounceStartExecution(ctx context.Context, fnID uuid.UUID, key string, newDebounceID, debounceID ulid.ULID) (DebounceStartStatus, error) {
+func (m *mockShardForIterator) DebounceStartExecution(ctx context.Context, scope Scope, key string, newDebounceID, debounceID ulid.ULID) (DebounceStartStatus, error) {
 	return DebounceStartStarted, nil
 }
 
-func (m *mockShardForIterator) DebouncePrepareMigration(ctx context.Context, fnID uuid.UUID, key string, fakeDebounceID ulid.ULID) (*ulid.ULID, int64, error) {
+func (m *mockShardForIterator) DebouncePrepareMigration(ctx context.Context, scope Scope, key string, fakeDebounceID ulid.ULID) (*ulid.ULID, int64, error) {
 	return nil, 0, nil
 }
 
-func (m *mockShardForIterator) DebounceGetItem(ctx context.Context, debounceID ulid.ULID) ([]byte, error) {
+func (m *mockShardForIterator) DebounceGetItem(ctx context.Context, scope Scope, debounceID ulid.ULID) ([]byte, error) {
 	return nil, nil
 }
 
-func (m *mockShardForIterator) DebounceDeleteItems(ctx context.Context, debounceIDs ...ulid.ULID) error {
+func (m *mockShardForIterator) DebounceDeleteItems(ctx context.Context, scope Scope, debounceIDs ...ulid.ULID) error {
 	return nil
 }
 
-func (m *mockShardForIterator) DebounceDeleteMigratingFlag(ctx context.Context, debounceID ulid.ULID) error {
+func (m *mockShardForIterator) DebounceDeleteMigratingFlag(ctx context.Context, scope Scope, debounceID ulid.ULID) error {
 	return nil
 }
 
-func (m *mockShardForIterator) DebounceGetPointer(ctx context.Context, fnID uuid.UUID, key string) (string, error) {
+func (m *mockShardForIterator) DebounceGetPointer(ctx context.Context, scope Scope, key string) (string, error) {
 	return "", nil
 }
 
-func (m *mockShardForIterator) DebounceDeletePointer(ctx context.Context, fnID uuid.UUID, key string) error {
+func (m *mockShardForIterator) DebounceDeletePointer(ctx context.Context, scope Scope, key string) error {
 	return nil
 }
 
@@ -232,15 +232,11 @@ func (m *mockShardForIterator) PeekAccountPartitions(ctx context.Context, accoun
 	return nil, nil
 }
 
-func (m *mockShardForIterator) PeekGlobalPartitions(ctx context.Context, peekLimit int64, peekUntil time.Time, sequential bool) ([]*QueuePartition, error) {
-	return nil, nil
-}
-
 func (m *mockShardForIterator) BacklogRefillConstraintCheck(ctx context.Context, shadowPart *QueueShadowPartition, backlog *QueueBacklog, constraints PartitionConstraintConfig, items []*QueueItem, operationIdempotencyKey string, now time.Time) (*BacklogRefillConstraintCheckResult, error) {
 	return nil, nil
 }
 
-func (m *mockShardForIterator) RemoveQueueItem(ctx context.Context, partitionID string, itemID string) error {
+func (m *mockShardForIterator) RemoveQueueItem(ctx context.Context, scope Scope, partitionID string, itemID string) error {
 	return nil
 }
 
@@ -324,7 +320,7 @@ func (m *mockShardForIterator) PeekShadowPartitions(ctx context.Context, account
 	return nil, nil
 }
 
-func (m *mockShardForIterator) IsMigrationLocked(ctx context.Context, fnID uuid.UUID) (*time.Time, error) {
+func (m *mockShardForIterator) IsMigrationLocked(ctx context.Context, scope Scope) (*time.Time, error) {
 	return nil, nil
 }
 
@@ -336,43 +332,39 @@ func (m *mockShardForIterator) DequeueByJobID(ctx context.Context, jobID string)
 	return nil
 }
 
-func (m *mockShardForIterator) ItemByID(ctx context.Context, jobID string) (*QueueItem, error) {
-	return nil, nil
-}
-
-func (m *mockShardForIterator) ItemExists(ctx context.Context, jobID string) (bool, error) {
+func (m *mockShardForIterator) ItemExists(ctx context.Context, scope Scope, jobID string) (bool, error) {
 	return false, nil
 }
 
-func (m *mockShardForIterator) ItemsByRunID(ctx context.Context, runID ulid.ULID) ([]*QueueItem, error) {
+func (m *mockShardForIterator) ItemsByRunID(ctx context.Context, scope Scope, runID ulid.ULID) ([]*QueueItem, error) {
 	return nil, nil
 }
 
-func (m *mockShardForIterator) PartitionBacklogSize(ctx context.Context, partitionID string) (int64, error) {
+func (m *mockShardForIterator) PartitionBacklogSize(ctx context.Context, scope Scope, partitionID string) (int64, error) {
 	return 0, nil
 }
 
-func (m *mockShardForIterator) PartitionByID(ctx context.Context, partitionID string) (*PartitionInspectionResult, error) {
+func (m *mockShardForIterator) PartitionByID(ctx context.Context, scope Scope, partitionID string) (*PartitionInspectionResult, error) {
 	return nil, nil
 }
 
-func (m *mockShardForIterator) UnpauseFunction(ctx context.Context, acctID, envID, fnID uuid.UUID) error {
+func (m *mockShardForIterator) UnpauseFunction(ctx context.Context, scope Scope) error {
 	return nil
 }
 
-func (m *mockShardForIterator) OutstandingJobCount(ctx context.Context, workspaceID, workflowID uuid.UUID, runID ulid.ULID) (int, error) {
+func (m *mockShardForIterator) OutstandingJobCount(ctx context.Context, scope Scope, runID ulid.ULID) (int, error) {
 	return 0, nil
 }
 
-func (m *mockShardForIterator) RunningCount(ctx context.Context, functionID uuid.UUID) (int64, error) {
+func (m *mockShardForIterator) RunningCount(ctx context.Context, scope Scope) (int64, error) {
 	return 0, nil
 }
 
-func (m *mockShardForIterator) StatusCount(ctx context.Context, workflowID uuid.UUID, status string) (int64, error) {
+func (m *mockShardForIterator) StatusCount(ctx context.Context, scope Scope, status string) (int64, error) {
 	return 0, nil
 }
 
-func (m *mockShardForIterator) RunJobs(ctx context.Context, workspaceID, workflowID uuid.UUID, runID ulid.ULID, limit, offset int64) ([]JobResponse, error) {
+func (m *mockShardForIterator) RunJobs(ctx context.Context, scope Scope, runID ulid.ULID, limit, offset int64) ([]JobResponse, error) {
 	return nil, nil
 }
 

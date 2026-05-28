@@ -139,7 +139,7 @@ type svc struct {
 	// queue allows us to enqueue next steps.
 	queue queue.Queue
 	// exec runs the specific actions.
-	exec          execution.Executor
+	exec      execution.Executor
 	debouncer debounce.Debouncer
 	batcher   batch.BatchManager
 	croner    cron.CronManager
@@ -445,7 +445,12 @@ func (s *svc) handleDebounce(ctx context.Context, item queue.Item) error {
 
 	for _, f := range all {
 		if f.ID == d.FunctionID {
-			di, err := s.debouncer.GetDebounceItem(ctx, d.DebounceID, d.AccountID)
+			scope := queue.Scope{
+				AccountID:  d.AccountID,
+				EnvID:      d.WorkspaceID,
+				FunctionID: d.FunctionID,
+			}
+			di, err := s.debouncer.GetDebounceItem(ctx, scope, d.DebounceID)
 			if err != nil {
 				if errors.Is(err, debounce.ErrDebounceNotFound) {
 					// This is expected after migrating items to a new primary cluster
@@ -512,7 +517,7 @@ func (s *svc) handleDebounce(ctx context.Context, item queue.Item) error {
 				if errors.Is(err, state.ErrIdentifierExists) ||
 					errors.Is(err, ErrFunctionSkipped) ||
 					errors.Is(err, ErrFunctionSkippedIdempotency) {
-					if err := s.debouncer.DeleteDebounceItem(ctx, d.DebounceID, *di, d.AccountID); err != nil {
+					if err := s.debouncer.DeleteDebounceItem(ctx, scope, d.DebounceID, *di); err != nil {
 						logger.StdlibLogger(ctx).ReportError(err, "error deleting debounce item")
 					}
 
@@ -525,7 +530,7 @@ func (s *svc) handleDebounce(ctx context.Context, item queue.Item) error {
 				span.SetAttributes(attribute.String(consts.OtelAttrSDKRunID, md.ID.RunID.String()))
 			}
 
-			if err := s.debouncer.DeleteDebounceItem(ctx, d.DebounceID, *di, d.AccountID); err != nil {
+			if err := s.debouncer.DeleteDebounceItem(ctx, scope, d.DebounceID, *di); err != nil {
 				logger.StdlibLogger(ctx).ReportError(err, "error deleting debounce item")
 			}
 		}
@@ -850,7 +855,11 @@ func (s *svc) handleEagerCancelBulkRun(ctx context.Context, c cqrs.Cancellation)
 		return fmt.Errorf("error selecting shard for cancellation: %w", err)
 	}
 
-	items, err := qm.ItemsByPartition(ctx, shard, c.FunctionID.String(), from, c.StartedBefore)
+	items, err := qm.ItemsByPartition(ctx, shard, queue.Scope{
+		AccountID:  c.AccountID,
+		EnvID:      c.WorkspaceID,
+		FunctionID: c.FunctionID,
+	}, c.FunctionID.String(), from, c.StartedBefore)
 	if err != nil {
 		return fmt.Errorf("error retrieving partition items: %w", err)
 	}
@@ -924,18 +933,21 @@ func (s *svc) handleCronHealthCheck(ctx context.Context, item queue.Item) error 
 		fn := inngest.Function{}
 		_ = json.Unmarshal([]byte(cqrsFn.Config), &fn)
 
-		// Get AppID
+		accountID := consts.DevServerAccountID
+		envID := cqrsFn.EnvID
 		appID := cqrsFn.AppID
 
 		for _, cronExpr := range fn.ScheduleExpressions() {
 			fn := fn
+			accountID := accountID
+			envID := envID
 			appID := appID
 			cronExpr := cronExpr
 
 			eg.Go(func() error {
 				l := s.log.With("fnID", fn.ID, "cronExpr", cronExpr, "fnVersion", fn.FunctionVersion)
 
-				status, err := s.croner.HealthCheck(ctx, fn.ID, cronExpr, fn.FunctionVersion)
+				status, err := s.croner.HealthCheck(ctx, accountID, envID, fn.ID, cronExpr, fn.FunctionVersion)
 				if err != nil {
 					atomic.AddInt64(&errored, 1)
 					l.Error("health check failed", "err", err)
@@ -946,8 +958,8 @@ func (s *svc) handleCronHealthCheck(ctx context.Context, item queue.Item) error 
 					l.Warn("cron health check failed, re-syncing")
 					err = s.croner.Sync(ctx, cron.CronItem{
 						ID:              ulid.MustNew(ulid.Now(), rand.Reader),
-						AccountID:       consts.DevServerAccountID,
-						WorkspaceID:     consts.DevServerEnvID,
+						AccountID:       accountID,
+						WorkspaceID:     envID,
 						AppID:           appID,
 						FunctionID:      fn.ID,
 						FunctionVersion: fn.FunctionVersion,

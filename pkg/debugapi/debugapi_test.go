@@ -3,6 +3,7 @@ package debugapi
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/inngest/inngest/pkg/execution/batch"
 	"github.com/inngest/inngest/pkg/execution/debounce"
 	"github.com/inngest/inngest/pkg/execution/queue"
+	"github.com/inngest/inngest/pkg/execution/state"
 	"github.com/inngest/inngest/pkg/execution/state/redis_state"
 	"github.com/inngest/inngest/pkg/inngest"
 	"github.com/inngest/inngest/pkg/util"
@@ -103,6 +105,77 @@ func setupDebouncer(t *testing.T, rc rueidis.Client) debounce.Debouncer {
 	return deb
 }
 
+func TestGetQueueItemByRunIDResolvesShardFromScope(t *testing.T) {
+	defaultRC, _ := setupTestRedis(t)
+	accountRC, _ := setupTestRedis(t)
+	ctx := context.Background()
+
+	defaultShard := redis_state.NewQueueShard(
+		consts.DefaultQueueShardName,
+		redis_state.NewUnshardedClient(defaultRC, redis_state.StateDefaultKey, redis_state.QueueDefaultKey).Queue(),
+	)
+	accountShard := redis_state.NewQueueShard(
+		"account-shard",
+		redis_state.NewUnshardedClient(accountRC, redis_state.StateDefaultKey, redis_state.QueueDefaultKey).Queue(),
+	)
+
+	accountID := uuid.New()
+	envID := uuid.New()
+	functionID := uuid.New()
+	runID := ulid.MustNew(ulid.Now(), rand.Reader)
+
+	shardRegistry, err := queue.NewShardRegistry(
+		map[string]queue.QueueShard{
+			defaultShard.Name(): defaultShard,
+			accountShard.Name(): accountShard,
+		},
+		queue.WithPrimary(defaultShard),
+		queue.WithShardSelector(func(ctx context.Context, id uuid.UUID, queueName *string) (queue.QueueShard, error) {
+			if id == accountID {
+				return accountShard, nil
+			}
+			return defaultShard, nil
+		}),
+	)
+	require.NoError(t, err)
+
+	q, err := queue.New(ctx, "debug-queue-item-test", shardRegistry)
+	require.NoError(t, err)
+
+	jobID := "run-item"
+	err = q.Enqueue(ctx, queue.Item{
+		JobID:       &jobID,
+		WorkspaceID: envID,
+		Kind:        queue.KindEdge,
+		Identifier: state.Identifier{
+			AccountID:   accountID,
+			WorkspaceID: envID,
+			WorkflowID:  functionID,
+			RunID:       runID,
+		},
+	}, time.Now(), queue.EnqueueOpts{})
+	require.NoError(t, err)
+
+	d := &debugAPI{
+		queue:  q,
+		shards: shardRegistry,
+	}
+
+	resp, err := d.GetQueueItem(ctx, &pb.QueueItemRequest{
+		RunId:      runID.String(),
+		AccountId:  accountID.String(),
+		EnvId:      envID.String(),
+		FunctionId: functionID.String(),
+	})
+	require.NoError(t, err)
+	require.Equal(t, accountShard.Name(), resp.GetQueueShard())
+
+	var item queue.QueueItem
+	require.NoError(t, json.Unmarshal(resp.GetData(), &item))
+	require.Equal(t, runID, item.Data.Identifier.RunID)
+	require.Equal(t, functionID, item.FunctionID)
+}
+
 // TestGetBatchInfoHandler tests the debug API handler for batch info.
 // Edge cases for BatchManager.GetBatchInfo are tested in pkg/execution/batch/batch_test.go.
 func TestGetBatchInfoHandler(t *testing.T) {
@@ -170,6 +243,8 @@ func TestGetSingletonInfoHandler(t *testing.T) {
 	d := &debugAPI{shards: shardRegistry}
 
 	functionID := uuid.New()
+	accountID := uuid.New()
+	envID := uuid.New()
 	singletonKey := functionID.String()
 	runID := ulid.MustNew(ulid.Now(), rand.Reader)
 
@@ -181,6 +256,8 @@ func TestGetSingletonInfoHandler(t *testing.T) {
 	// Test handler correctly converts store response to protobuf
 	resp, err := d.GetSingletonInfo(ctx, &pb.SingletonInfoRequest{
 		FunctionId: functionID.String(),
+		AccountId:  accountID.String(),
+		EnvId:      envID.String(),
 	})
 	require.NoError(t, err)
 	require.True(t, resp.HasLock)
@@ -234,6 +311,8 @@ func TestGetDebounceInfoHandler(t *testing.T) {
 	resp, err := d.GetDebounceInfo(ctx, &pb.DebounceInfoRequest{
 		FunctionId:  functionID.String(),
 		DebounceKey: functionID.String(),
+		AccountId:   accountID.String(),
+		EnvId:       workspaceID.String(),
 	})
 	require.NoError(t, err)
 	require.True(t, resp.HasDebounce)
@@ -450,6 +529,8 @@ func TestDeleteSingletonLockHandler(t *testing.T) {
 	d := &debugAPI{shards: shardRegistry}
 
 	functionID := uuid.New()
+	accountID := uuid.New()
+	envID := uuid.New()
 	singletonKey := functionID.String()
 	runID := ulid.MustNew(ulid.Now(), rand.Reader)
 
@@ -461,6 +542,8 @@ func TestDeleteSingletonLockHandler(t *testing.T) {
 	// Test handler correctly deletes the lock
 	resp, err := d.DeleteSingletonLock(ctx, &pb.DeleteSingletonLockRequest{
 		FunctionId: functionID.String(),
+		AccountId:  accountID.String(),
+		EnvId:      envID.String(),
 	})
 	require.NoError(t, err)
 	require.True(t, resp.Deleted)
@@ -469,6 +552,8 @@ func TestDeleteSingletonLockHandler(t *testing.T) {
 	// Verify lock no longer exists
 	infoResp, err := d.GetSingletonInfo(ctx, &pb.SingletonInfoRequest{
 		FunctionId: functionID.String(),
+		AccountId:  accountID.String(),
+		EnvId:      envID.String(),
 	})
 	require.NoError(t, err)
 	require.False(t, infoResp.HasLock)
@@ -595,6 +680,8 @@ func TestDeleteDebounceHandler(t *testing.T) {
 	resp, err := d.DeleteDebounce(ctx, &pb.DeleteDebounceRequest{
 		FunctionId:  functionID.String(),
 		DebounceKey: functionID.String(),
+		AccountId:   accountID.String(),
+		EnvId:       workspaceID.String(),
 	})
 	require.NoError(t, err)
 	require.True(t, resp.Deleted)
@@ -605,6 +692,8 @@ func TestDeleteDebounceHandler(t *testing.T) {
 	infoResp, err := d.GetDebounceInfo(ctx, &pb.DebounceInfoRequest{
 		FunctionId:  functionID.String(),
 		DebounceKey: functionID.String(),
+		AccountId:   accountID.String(),
+		EnvId:       workspaceID.String(),
 	})
 	require.NoError(t, err)
 	require.False(t, infoResp.HasDebounce)
@@ -656,11 +745,72 @@ func TestRunDebounceHandler(t *testing.T) {
 	resp, err := d.RunDebounce(ctx, &pb.RunDebounceRequest{
 		FunctionId:  functionID.String(),
 		DebounceKey: functionID.String(),
+		AccountId:   accountID.String(),
+		EnvId:       workspaceID.String(),
 	})
 	require.NoError(t, err)
 	require.True(t, resp.Scheduled)
 	require.NotEmpty(t, resp.DebounceId)
 	require.Equal(t, eventID.String(), resp.EventId)
+}
+
+func TestDeleteDebounceByIDHandler(t *testing.T) {
+	rc, _ := setupTestRedis(t)
+	ctx := context.Background()
+
+	redisDebouncer := setupDebouncer(t, rc)
+	d := &debugAPI{debouncer: redisDebouncer}
+
+	accountID := uuid.New()
+	workspaceID := uuid.New()
+	appID := uuid.New()
+	functionID := uuid.New()
+	eventID := ulid.MustNew(ulid.Now(), rand.Reader)
+
+	di := debounce.DebounceItem{
+		AccountID:       accountID,
+		WorkspaceID:     workspaceID,
+		AppID:           appID,
+		FunctionID:      functionID,
+		FunctionVersion: 1,
+		EventID:         eventID,
+		Event: event.Event{
+			Name:      "test/debounce-event",
+			ID:        eventID.String(),
+			Timestamp: time.Now().UnixMilli(),
+			Data:      map[string]any{"key": "value"},
+		},
+	}
+
+	fn := inngest.Function{
+		ID: functionID,
+		Debounce: &inngest.Debounce{
+			Key:     nil,
+			Period:  "10s",
+			Timeout: util.StrPtr("60s"),
+		},
+	}
+
+	err := redisDebouncer.Debounce(ctx, di, fn)
+	require.NoError(t, err)
+
+	infoResp, err := d.GetDebounceInfo(ctx, &pb.DebounceInfoRequest{
+		FunctionId:  functionID.String(),
+		DebounceKey: functionID.String(),
+		AccountId:   accountID.String(),
+		EnvId:       workspaceID.String(),
+	})
+	require.NoError(t, err)
+	require.True(t, infoResp.HasDebounce)
+
+	resp, err := d.DeleteDebounceByID(ctx, &pb.DeleteDebounceByIDRequest{
+		DebounceIds: []string{infoResp.DebounceId},
+		AccountId:   accountID.String(),
+		EnvId:       workspaceID.String(),
+		FunctionId:  functionID.String(),
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{infoResp.DebounceId}, resp.DeletedIds)
 }
 
 func TestDeleteDebounceNilDebouncer(t *testing.T) {
