@@ -110,6 +110,13 @@ const (
 	// MaxEvents is the maximum number of events we can parse in a single batch.
 	MaxEvents = 5_000
 
+	// MaxEventSessions is the maximum number of sessions on a single event.
+	MaxEventSessions = 5
+	// MaxEventSessionNameLength is the maximum number of characters in a session name.
+	MaxEventSessionNameLength = 128
+	// MaxEventSessionIDLength is the maximum number of characters in a session value.
+	MaxEventSessionIDLength = 512
+
 	InngestEventDataPrefix = "_inngest"
 	// InvokeSlugKey is the data key used to store the fn name when invoking a function
 	// via an RPC-like call, abstracting event-driven fanout.

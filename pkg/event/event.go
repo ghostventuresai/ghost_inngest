@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -62,6 +64,9 @@ type Event struct {
 	Timestamp int64  `json:"ts,omitempty"`
 	Version   string `json:"v,omitempty"`
 
+	// Sessions groups runs triggered by this event.
+	Sessions Sessions `json:"sessions,omitempty"`
+
 	// User represents user-specific information for the event.
 	//
 	// Deprecated:  this will be removed in favour of storing everything within data.
@@ -70,6 +75,38 @@ type Event struct {
 	// size represents the size of the event in bytes, set during
 	// the UnmarshalJSON call.
 	size int
+}
+
+// Sessions maps a session name to its value.
+type Sessions map[string]string
+
+func (s *Sessions) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*s = nil
+		return nil
+	}
+
+	raw := map[string]any{}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+
+	out := Sessions{}
+	for name, value := range raw {
+		switch v := value.(type) {
+		case string:
+			out[name] = v
+		case float64:
+			out[name] = strconv.FormatFloat(v, 'f', -1, 64)
+		case bool:
+			out[name] = strconv.FormatBool(v)
+		default:
+			return fmt.Errorf("event session %q must be a string, number, or boolean", name)
+		}
+	}
+
+	*s = out
+	return nil
 }
 
 func (e *Event) UnmarshalJSON(data []byte) error {
@@ -125,6 +162,9 @@ func (e Event) Map() map[string]any {
 	if e.Version != "" {
 		data["v"] = e.Version
 	}
+	if len(e.Sessions) > 0 {
+		data["sessions"] = e.Sessions
+	}
 
 	return data
 }
@@ -142,6 +182,24 @@ func (e Event) Validate(ctx context.Context) error {
 		}
 		if t.After(endTimestamp) {
 			return errors.New("timestamp is after Jan 1, 2100")
+		}
+	}
+
+	if len(e.Sessions) > consts.MaxEventSessions {
+		return fmt.Errorf("event sessions can include at most %d entries", consts.MaxEventSessions)
+	}
+	for name, id := range e.Sessions {
+		if name == "" {
+			return errors.New("event session names cannot be empty")
+		}
+		if len(name) > consts.MaxEventSessionNameLength {
+			return fmt.Errorf("event session name %q exceeds %d characters", name, consts.MaxEventSessionNameLength)
+		}
+		if id == "" {
+			return fmt.Errorf("event session %q cannot have an empty ID", name)
+		}
+		if len(id) > consts.MaxEventSessionIDLength {
+			return fmt.Errorf("event session %q exceeds %d characters", name, consts.MaxEventSessionIDLength)
 		}
 	}
 
