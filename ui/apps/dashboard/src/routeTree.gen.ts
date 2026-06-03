@@ -55,6 +55,7 @@ import { Route as AuthedSettingsIntegrationsNeonIndexRouteImport } from './route
 import { Route as AuthedSettingsIntegrationsDatadogIndexRouteImport } from './routes/_authed/settings/integrations/datadog/index'
 import { Route as AuthedIntegrationsVercelCallbackIndexRouteImport } from './routes/_authed/integrations/vercel/callback/index'
 import { Route as AuthedEnvEnvSlugUnattachedSyncsIndexRouteImport } from './routes/_authed/env/$envSlug/unattached-syncs/index'
+import { Route as AuthedEnvEnvSlugSessionsIndexRouteImport } from './routes/_authed/env/$envSlug/sessions/index'
 import { Route as AuthedEnvEnvSlugRunsIndexRouteImport } from './routes/_authed/env/$envSlug/runs/index'
 import { Route as AuthedEnvEnvSlugMetricsIndexRouteImport } from './routes/_authed/env/$envSlug/metrics/index'
 import { Route as AuthedEnvEnvSlugManageIndexRouteImport } from './routes/_authed/env/$envSlug/manage/index'
@@ -82,6 +83,7 @@ import { Route as AuthedSettingsIntegrationsDatadogStartIndexRouteImport } from 
 import { Route as AuthedSettingsIntegrationsDatadogFinishIndexRouteImport } from './routes/_authed/settings/integrations/datadog/finish/index'
 import { Route as AuthedSettingsIntegrationsDatadogConnectEnvIndexRouteImport } from './routes/_authed/settings/integrations/datadog/connect-env/index'
 import { Route as AuthedIntegrationsVercelCallbackSuccessIndexRouteImport } from './routes/_authed/integrations/vercel/callback/success/index'
+import { Route as AuthedEnvEnvSlugSessionsIdentifierIndexRouteImport } from './routes/_authed/env/$envSlug/sessions/$identifier/index'
 import { Route as AuthedEnvEnvSlugRunsRunIDIndexRouteImport } from './routes/_authed/env/$envSlug/runs/$runID/index'
 import { Route as AuthedEnvEnvSlugOnboardingStepIndexRouteImport } from './routes/_authed/env/$envSlug/onboarding/$step/index'
 import { Route as AuthedEnvEnvSlugManageSigningKeyIndexRouteImport } from './routes/_authed/env/$envSlug/manage/signing-key/index'
@@ -93,6 +95,7 @@ import { Route as AuthedEnvEnvSlugDebuggerFunctionSlugIndexRouteImport } from '.
 import { Route as AuthedEnvEnvSlugAppsSyncNewIndexRouteImport } from './routes/_authed/env/$envSlug/apps/sync-new/index'
 import { Route as AuthedEnvEnvSlugAppsExternalIDIndexRouteImport } from './routes/_authed/env/$envSlug/apps/$externalID/index'
 import { Route as AuthedSettingsIntegrationsVercelConfigureIdIndexRouteImport } from './routes/_authed/settings/integrations/vercel/configure/$id/index'
+import { Route as AuthedEnvEnvSlugSessionsIdentifierSessionValueIndexRouteImport } from './routes/_authed/env/$envSlug/sessions/$identifier/$sessionValue/index'
 import { Route as AuthedEnvEnvSlugManageIngestKeysKeyIDIndexRouteImport } from './routes/_authed/env/$envSlug/manage/$ingestKeys/$keyID/index'
 import { Route as AuthedEnvEnvSlugFunctionsSlugRunsIndexRouteImport } from './routes/_authed/env/$envSlug/functions/$slug/runs/index'
 import { Route as AuthedEnvEnvSlugFunctionsSlugReplaysIndexRouteImport } from './routes/_authed/env/$envSlug/functions/$slug/replays/index'
@@ -352,6 +355,12 @@ const AuthedEnvEnvSlugUnattachedSyncsIndexRoute =
     path: '/',
     getParentRoute: () => AuthedEnvEnvSlugUnattachedSyncsRouteRoute,
   } as any)
+const AuthedEnvEnvSlugSessionsIndexRoute =
+  AuthedEnvEnvSlugSessionsIndexRouteImport.update({
+    id: '/sessions/',
+    path: '/sessions/',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+  } as any)
 const AuthedEnvEnvSlugRunsIndexRoute =
   AuthedEnvEnvSlugRunsIndexRouteImport.update({
     id: '/runs/',
@@ -514,6 +523,12 @@ const AuthedIntegrationsVercelCallbackSuccessIndexRoute =
     path: '/integrations/vercel/callback/success/',
     getParentRoute: () => AuthedRoute,
   } as any)
+const AuthedEnvEnvSlugSessionsIdentifierIndexRoute =
+  AuthedEnvEnvSlugSessionsIdentifierIndexRouteImport.update({
+    id: '/sessions/$identifier/',
+    path: '/sessions/$identifier/',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+  } as any)
 const AuthedEnvEnvSlugRunsRunIDIndexRoute =
   AuthedEnvEnvSlugRunsRunIDIndexRouteImport.update({
     id: '/runs/$runID/',
@@ -579,6 +594,12 @@ const AuthedSettingsIntegrationsVercelConfigureIdIndexRoute =
     id: '/integrations/vercel/configure/$id/',
     path: '/integrations/vercel/configure/$id/',
     getParentRoute: () => AuthedSettingsRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugSessionsIdentifierSessionValueIndexRoute =
+  AuthedEnvEnvSlugSessionsIdentifierSessionValueIndexRouteImport.update({
+    id: '/sessions/$identifier/$sessionValue/',
+    path: '/sessions/$identifier/$sessionValue/',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
   } as any)
 const AuthedEnvEnvSlugManageIngestKeysKeyIDIndexRoute =
   AuthedEnvEnvSlugManageIngestKeysKeyIDIndexRouteImport.update({
@@ -686,6 +707,7 @@ export interface FileRoutesByFullPath {
   '/env/$envSlug/manage/': typeof AuthedEnvEnvSlugManageIndexRoute
   '/env/$envSlug/metrics/': typeof AuthedEnvEnvSlugMetricsIndexRoute
   '/env/$envSlug/runs/': typeof AuthedEnvEnvSlugRunsIndexRoute
+  '/env/$envSlug/sessions/': typeof AuthedEnvEnvSlugSessionsIndexRoute
   '/env/$envSlug/unattached-syncs/': typeof AuthedEnvEnvSlugUnattachedSyncsIndexRoute
   '/integrations/vercel/callback/': typeof AuthedIntegrationsVercelCallbackIndexRoute
   '/settings/integrations/datadog/': typeof AuthedSettingsIntegrationsDatadogIndexRoute
@@ -703,6 +725,7 @@ export interface FileRoutesByFullPath {
   '/env/$envSlug/manage/signing-key/': typeof AuthedEnvEnvSlugManageSigningKeyIndexRoute
   '/env/$envSlug/onboarding/$step/': typeof AuthedEnvEnvSlugOnboardingStepIndexRoute
   '/env/$envSlug/runs/$runID/': typeof AuthedEnvEnvSlugRunsRunIDIndexRoute
+  '/env/$envSlug/sessions/$identifier/': typeof AuthedEnvEnvSlugSessionsIdentifierIndexRoute
   '/integrations/vercel/callback/success/': typeof AuthedIntegrationsVercelCallbackSuccessIndexRoute
   '/settings/integrations/datadog/connect-env/': typeof AuthedSettingsIntegrationsDatadogConnectEnvIndexRoute
   '/settings/integrations/datadog/finish/': typeof AuthedSettingsIntegrationsDatadogFinishIndexRoute
@@ -719,6 +742,7 @@ export interface FileRoutesByFullPath {
   '/env/$envSlug/functions/$slug/replays/': typeof AuthedEnvEnvSlugFunctionsSlugReplaysIndexRoute
   '/env/$envSlug/functions/$slug/runs/': typeof AuthedEnvEnvSlugFunctionsSlugRunsIndexRoute
   '/env/$envSlug/manage/$ingestKeys/$keyID/': typeof AuthedEnvEnvSlugManageIngestKeysKeyIDIndexRoute
+  '/env/$envSlug/sessions/$identifier/$sessionValue/': typeof AuthedEnvEnvSlugSessionsIdentifierSessionValueIndexRoute
   '/settings/integrations/vercel/configure/$id/': typeof AuthedSettingsIntegrationsVercelConfigureIdIndexRoute
   '/env/$envSlug/functions/$slug/replays/$replayID/': typeof AuthedEnvEnvSlugFunctionsSlugReplaysReplayIDIndexRoute
 }
@@ -767,6 +791,7 @@ export interface FileRoutesByTo {
   '/env/$envSlug/manage': typeof AuthedEnvEnvSlugManageIndexRoute
   '/env/$envSlug/metrics': typeof AuthedEnvEnvSlugMetricsIndexRoute
   '/env/$envSlug/runs': typeof AuthedEnvEnvSlugRunsIndexRoute
+  '/env/$envSlug/sessions': typeof AuthedEnvEnvSlugSessionsIndexRoute
   '/env/$envSlug/unattached-syncs': typeof AuthedEnvEnvSlugUnattachedSyncsIndexRoute
   '/integrations/vercel/callback': typeof AuthedIntegrationsVercelCallbackIndexRoute
   '/settings/integrations/datadog': typeof AuthedSettingsIntegrationsDatadogIndexRoute
@@ -784,6 +809,7 @@ export interface FileRoutesByTo {
   '/env/$envSlug/manage/signing-key': typeof AuthedEnvEnvSlugManageSigningKeyIndexRoute
   '/env/$envSlug/onboarding/$step': typeof AuthedEnvEnvSlugOnboardingStepIndexRoute
   '/env/$envSlug/runs/$runID': typeof AuthedEnvEnvSlugRunsRunIDIndexRoute
+  '/env/$envSlug/sessions/$identifier': typeof AuthedEnvEnvSlugSessionsIdentifierIndexRoute
   '/integrations/vercel/callback/success': typeof AuthedIntegrationsVercelCallbackSuccessIndexRoute
   '/settings/integrations/datadog/connect-env': typeof AuthedSettingsIntegrationsDatadogConnectEnvIndexRoute
   '/settings/integrations/datadog/finish': typeof AuthedSettingsIntegrationsDatadogFinishIndexRoute
@@ -800,6 +826,7 @@ export interface FileRoutesByTo {
   '/env/$envSlug/functions/$slug/replays': typeof AuthedEnvEnvSlugFunctionsSlugReplaysIndexRoute
   '/env/$envSlug/functions/$slug/runs': typeof AuthedEnvEnvSlugFunctionsSlugRunsIndexRoute
   '/env/$envSlug/manage/$ingestKeys/$keyID': typeof AuthedEnvEnvSlugManageIngestKeysKeyIDIndexRoute
+  '/env/$envSlug/sessions/$identifier/$sessionValue': typeof AuthedEnvEnvSlugSessionsIdentifierSessionValueIndexRoute
   '/settings/integrations/vercel/configure/$id': typeof AuthedSettingsIntegrationsVercelConfigureIdIndexRoute
   '/env/$envSlug/functions/$slug/replays/$replayID': typeof AuthedEnvEnvSlugFunctionsSlugReplaysReplayIDIndexRoute
 }
@@ -862,6 +889,7 @@ export interface FileRoutesById {
   '/_authed/env/$envSlug/manage/': typeof AuthedEnvEnvSlugManageIndexRoute
   '/_authed/env/$envSlug/metrics/': typeof AuthedEnvEnvSlugMetricsIndexRoute
   '/_authed/env/$envSlug/runs/': typeof AuthedEnvEnvSlugRunsIndexRoute
+  '/_authed/env/$envSlug/sessions/': typeof AuthedEnvEnvSlugSessionsIndexRoute
   '/_authed/env/$envSlug/unattached-syncs/': typeof AuthedEnvEnvSlugUnattachedSyncsIndexRoute
   '/_authed/integrations/vercel/callback/': typeof AuthedIntegrationsVercelCallbackIndexRoute
   '/_authed/settings/integrations/datadog/': typeof AuthedSettingsIntegrationsDatadogIndexRoute
@@ -879,6 +907,7 @@ export interface FileRoutesById {
   '/_authed/env/$envSlug/manage/signing-key/': typeof AuthedEnvEnvSlugManageSigningKeyIndexRoute
   '/_authed/env/$envSlug/onboarding/$step/': typeof AuthedEnvEnvSlugOnboardingStepIndexRoute
   '/_authed/env/$envSlug/runs/$runID/': typeof AuthedEnvEnvSlugRunsRunIDIndexRoute
+  '/_authed/env/$envSlug/sessions/$identifier/': typeof AuthedEnvEnvSlugSessionsIdentifierIndexRoute
   '/_authed/integrations/vercel/callback/success/': typeof AuthedIntegrationsVercelCallbackSuccessIndexRoute
   '/_authed/settings/integrations/datadog/connect-env/': typeof AuthedSettingsIntegrationsDatadogConnectEnvIndexRoute
   '/_authed/settings/integrations/datadog/finish/': typeof AuthedSettingsIntegrationsDatadogFinishIndexRoute
@@ -895,6 +924,7 @@ export interface FileRoutesById {
   '/_authed/env/$envSlug/functions/$slug/replays/': typeof AuthedEnvEnvSlugFunctionsSlugReplaysIndexRoute
   '/_authed/env/$envSlug/functions/$slug/runs/': typeof AuthedEnvEnvSlugFunctionsSlugRunsIndexRoute
   '/_authed/env/$envSlug/manage/$ingestKeys/$keyID/': typeof AuthedEnvEnvSlugManageIngestKeysKeyIDIndexRoute
+  '/_authed/env/$envSlug/sessions/$identifier/$sessionValue/': typeof AuthedEnvEnvSlugSessionsIdentifierSessionValueIndexRoute
   '/_authed/settings/integrations/vercel/configure/$id/': typeof AuthedSettingsIntegrationsVercelConfigureIdIndexRoute
   '/_authed/env/$envSlug/functions/$slug/replays/$replayID/': typeof AuthedEnvEnvSlugFunctionsSlugReplaysReplayIDIndexRoute
 }
@@ -957,6 +987,7 @@ export interface FileRouteTypes {
     | '/env/$envSlug/manage/'
     | '/env/$envSlug/metrics/'
     | '/env/$envSlug/runs/'
+    | '/env/$envSlug/sessions/'
     | '/env/$envSlug/unattached-syncs/'
     | '/integrations/vercel/callback/'
     | '/settings/integrations/datadog/'
@@ -974,6 +1005,7 @@ export interface FileRouteTypes {
     | '/env/$envSlug/manage/signing-key/'
     | '/env/$envSlug/onboarding/$step/'
     | '/env/$envSlug/runs/$runID/'
+    | '/env/$envSlug/sessions/$identifier/'
     | '/integrations/vercel/callback/success/'
     | '/settings/integrations/datadog/connect-env/'
     | '/settings/integrations/datadog/finish/'
@@ -990,6 +1022,7 @@ export interface FileRouteTypes {
     | '/env/$envSlug/functions/$slug/replays/'
     | '/env/$envSlug/functions/$slug/runs/'
     | '/env/$envSlug/manage/$ingestKeys/$keyID/'
+    | '/env/$envSlug/sessions/$identifier/$sessionValue/'
     | '/settings/integrations/vercel/configure/$id/'
     | '/env/$envSlug/functions/$slug/replays/$replayID/'
   fileRoutesByTo: FileRoutesByTo
@@ -1038,6 +1071,7 @@ export interface FileRouteTypes {
     | '/env/$envSlug/manage'
     | '/env/$envSlug/metrics'
     | '/env/$envSlug/runs'
+    | '/env/$envSlug/sessions'
     | '/env/$envSlug/unattached-syncs'
     | '/integrations/vercel/callback'
     | '/settings/integrations/datadog'
@@ -1055,6 +1089,7 @@ export interface FileRouteTypes {
     | '/env/$envSlug/manage/signing-key'
     | '/env/$envSlug/onboarding/$step'
     | '/env/$envSlug/runs/$runID'
+    | '/env/$envSlug/sessions/$identifier'
     | '/integrations/vercel/callback/success'
     | '/settings/integrations/datadog/connect-env'
     | '/settings/integrations/datadog/finish'
@@ -1071,6 +1106,7 @@ export interface FileRouteTypes {
     | '/env/$envSlug/functions/$slug/replays'
     | '/env/$envSlug/functions/$slug/runs'
     | '/env/$envSlug/manage/$ingestKeys/$keyID'
+    | '/env/$envSlug/sessions/$identifier/$sessionValue'
     | '/settings/integrations/vercel/configure/$id'
     | '/env/$envSlug/functions/$slug/replays/$replayID'
   id:
@@ -1132,6 +1168,7 @@ export interface FileRouteTypes {
     | '/_authed/env/$envSlug/manage/'
     | '/_authed/env/$envSlug/metrics/'
     | '/_authed/env/$envSlug/runs/'
+    | '/_authed/env/$envSlug/sessions/'
     | '/_authed/env/$envSlug/unattached-syncs/'
     | '/_authed/integrations/vercel/callback/'
     | '/_authed/settings/integrations/datadog/'
@@ -1149,6 +1186,7 @@ export interface FileRouteTypes {
     | '/_authed/env/$envSlug/manage/signing-key/'
     | '/_authed/env/$envSlug/onboarding/$step/'
     | '/_authed/env/$envSlug/runs/$runID/'
+    | '/_authed/env/$envSlug/sessions/$identifier/'
     | '/_authed/integrations/vercel/callback/success/'
     | '/_authed/settings/integrations/datadog/connect-env/'
     | '/_authed/settings/integrations/datadog/finish/'
@@ -1165,6 +1203,7 @@ export interface FileRouteTypes {
     | '/_authed/env/$envSlug/functions/$slug/replays/'
     | '/_authed/env/$envSlug/functions/$slug/runs/'
     | '/_authed/env/$envSlug/manage/$ingestKeys/$keyID/'
+    | '/_authed/env/$envSlug/sessions/$identifier/$sessionValue/'
     | '/_authed/settings/integrations/vercel/configure/$id/'
     | '/_authed/env/$envSlug/functions/$slug/replays/$replayID/'
   fileRoutesById: FileRoutesById
@@ -1514,6 +1553,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthedEnvEnvSlugUnattachedSyncsIndexRouteImport
       parentRoute: typeof AuthedEnvEnvSlugUnattachedSyncsRouteRoute
     }
+    '/_authed/env/$envSlug/sessions/': {
+      id: '/_authed/env/$envSlug/sessions/'
+      path: '/sessions'
+      fullPath: '/env/$envSlug/sessions/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugSessionsIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    }
     '/_authed/env/$envSlug/runs/': {
       id: '/_authed/env/$envSlug/runs/'
       path: '/runs'
@@ -1703,6 +1749,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthedIntegrationsVercelCallbackSuccessIndexRouteImport
       parentRoute: typeof AuthedRoute
     }
+    '/_authed/env/$envSlug/sessions/$identifier/': {
+      id: '/_authed/env/$envSlug/sessions/$identifier/'
+      path: '/sessions/$identifier'
+      fullPath: '/env/$envSlug/sessions/$identifier/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugSessionsIdentifierIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    }
     '/_authed/env/$envSlug/runs/$runID/': {
       id: '/_authed/env/$envSlug/runs/$runID/'
       path: '/runs/$runID'
@@ -1779,6 +1832,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/settings/integrations/vercel/configure/$id/'
       preLoaderRoute: typeof AuthedSettingsIntegrationsVercelConfigureIdIndexRouteImport
       parentRoute: typeof AuthedSettingsRouteRoute
+    }
+    '/_authed/env/$envSlug/sessions/$identifier/$sessionValue/': {
+      id: '/_authed/env/$envSlug/sessions/$identifier/$sessionValue/'
+      path: '/sessions/$identifier/$sessionValue'
+      fullPath: '/env/$envSlug/sessions/$identifier/$sessionValue/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugSessionsIdentifierSessionValueIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
     }
     '/_authed/env/$envSlug/manage/$ingestKeys/$keyID/': {
       id: '/_authed/env/$envSlug/manage/$ingestKeys/$keyID/'
@@ -2155,10 +2215,13 @@ interface AuthedEnvEnvSlugRouteRouteChildren {
   AuthedEnvEnvSlugInsightsIndexRoute: typeof AuthedEnvEnvSlugInsightsIndexRoute
   AuthedEnvEnvSlugMetricsIndexRoute: typeof AuthedEnvEnvSlugMetricsIndexRoute
   AuthedEnvEnvSlugRunsIndexRoute: typeof AuthedEnvEnvSlugRunsIndexRoute
+  AuthedEnvEnvSlugSessionsIndexRoute: typeof AuthedEnvEnvSlugSessionsIndexRoute
   AuthedEnvEnvSlugDebuggerFunctionSlugIndexRoute: typeof AuthedEnvEnvSlugDebuggerFunctionSlugIndexRoute
   AuthedEnvEnvSlugEventsEventIDIndexRoute: typeof AuthedEnvEnvSlugEventsEventIDIndexRoute
   AuthedEnvEnvSlugRunsRunIDIndexRoute: typeof AuthedEnvEnvSlugRunsRunIDIndexRoute
+  AuthedEnvEnvSlugSessionsIdentifierIndexRoute: typeof AuthedEnvEnvSlugSessionsIdentifierIndexRoute
   AuthedEnvEnvSlugExperimentsFunctionSlugExperimentNameIndexRoute: typeof AuthedEnvEnvSlugExperimentsFunctionSlugExperimentNameIndexRoute
+  AuthedEnvEnvSlugSessionsIdentifierSessionValueIndexRoute: typeof AuthedEnvEnvSlugSessionsIdentifierSessionValueIndexRoute
 }
 
 const AuthedEnvEnvSlugRouteRouteChildren: AuthedEnvEnvSlugRouteRouteChildren = {
@@ -2181,13 +2244,18 @@ const AuthedEnvEnvSlugRouteRouteChildren: AuthedEnvEnvSlugRouteRouteChildren = {
   AuthedEnvEnvSlugInsightsIndexRoute: AuthedEnvEnvSlugInsightsIndexRoute,
   AuthedEnvEnvSlugMetricsIndexRoute: AuthedEnvEnvSlugMetricsIndexRoute,
   AuthedEnvEnvSlugRunsIndexRoute: AuthedEnvEnvSlugRunsIndexRoute,
+  AuthedEnvEnvSlugSessionsIndexRoute: AuthedEnvEnvSlugSessionsIndexRoute,
   AuthedEnvEnvSlugDebuggerFunctionSlugIndexRoute:
     AuthedEnvEnvSlugDebuggerFunctionSlugIndexRoute,
   AuthedEnvEnvSlugEventsEventIDIndexRoute:
     AuthedEnvEnvSlugEventsEventIDIndexRoute,
   AuthedEnvEnvSlugRunsRunIDIndexRoute: AuthedEnvEnvSlugRunsRunIDIndexRoute,
+  AuthedEnvEnvSlugSessionsIdentifierIndexRoute:
+    AuthedEnvEnvSlugSessionsIdentifierIndexRoute,
   AuthedEnvEnvSlugExperimentsFunctionSlugExperimentNameIndexRoute:
     AuthedEnvEnvSlugExperimentsFunctionSlugExperimentNameIndexRoute,
+  AuthedEnvEnvSlugSessionsIdentifierSessionValueIndexRoute:
+    AuthedEnvEnvSlugSessionsIdentifierSessionValueIndexRoute,
 }
 
 const AuthedEnvEnvSlugRouteRouteWithChildren =

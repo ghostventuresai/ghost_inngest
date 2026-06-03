@@ -241,6 +241,24 @@ export const pathCreator = {
   runs({ envSlug }: { envSlug: string }) {
     return `/env/${envSlug}/runs`;
   },
+  sessions({ envSlug, identifier }: { envSlug: string; identifier?: string }) {
+    return identifier
+      ? `/env/${envSlug}/sessions/${encodeURIComponent(identifier)}`
+      : `/env/${envSlug}/sessions`;
+  },
+  session({
+    envSlug,
+    identifier,
+    value,
+  }: {
+    envSlug: string;
+    identifier: string;
+    value: string;
+  }) {
+    return `/env/${envSlug}/sessions/${encodeURIComponent(
+      identifier,
+    )}/${encodeURIComponent(value)}`;
+  },
   signingKeys({ envSlug }: { envSlug: string }) {
     return `/env/${envSlug}/manage/signing-key`;
   },

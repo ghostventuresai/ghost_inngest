@@ -28,6 +28,7 @@ type ExtractedValues struct {
 	EnvID *uuid.UUID
 	EventIDs *[]string
 	EventsInput *string
+	Sessions *map[string]string
 	TriggeringEventName *string
 	FunctionID *uuid.UUID
 	FunctionName *string

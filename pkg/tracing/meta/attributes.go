@@ -27,6 +27,7 @@ var Attrs = struct {
 	EnvID               attr[*uuid.UUID]
 	EventIDs            attr[*[]string]
 	EventsInput         attr[*string]
+	Sessions            attr[*map[string]string]
 	TriggeringEventName attr[*string]
 	FunctionID          attr[*uuid.UUID]
 	FunctionName        attr[*string]
@@ -193,6 +194,7 @@ var Attrs = struct {
 	EnvID:                              UUIDAttr("env.id"),
 	EventIDs:                           StringSliceAttr("event.ids"),
 	EventsInput:                        StringAttr("events.input"),
+	Sessions:                           JsonAttr[map[string]string]("event.sessions"),
 	TriggeringEventName:                StringAttr("event.trigger.name"),
 	FunctionID:                         UUIDAttr("function.id"),
 	FunctionName:                       StringAttr("function.name"),
