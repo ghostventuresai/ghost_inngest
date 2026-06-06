@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v1.26.1] - 2026-06-06
+
+### ⚙️ Miscellaneous Tasks
+
+- Update v2 /runs to use latest trace span structures (#4346)
+
 ## [v1.26.0] - 2026-06-05
 
 ### 🚀 Features
@@ -24,6 +30,7 @@ All notable changes to this project will be documented in this file.
 ### ⚙️ Miscellaneous Tasks
 
 - *(tracing)* Add more conditional traces around scheduling (#4323)
+- *(release)* V1.26.0 (#4328)
 
 ## [v1.25.0] - 2026-06-03
 
